@@ -23,6 +23,37 @@ const pruneSignalName = "___prune"
 // further than this into the future are pruned.
 const allowableTimeSkew = 5 * time.Minute
 
+// Decoded-layer partition clamp windows (scale review R3 #2), mirroring din's
+// raw_events partitionSafeTime (din internal/lake/row.go). lake.signals and
+// lake.events are PARTITIONED BY day("timestamp") off the PAYLOAD timestamp,
+// which din's envelope clamp never touches — without this a broken-clock
+// payload (epoch-0 unset RTC, 1980/2019 GPS-week rollover, 2000 factory
+// default, 2099 runaway) mints a permanent singleton day-partition that
+// ducklake_merge_adjacent_files can never consolidate (merge is
+// within-partition). maxPastWindow must comfortably exceed the longest legit
+// offline buffer flush; maxFutureWindow tolerates clock skew past the 5-minute
+// prune for replayed spans (isFutureTimestamp compares against wall clock, the
+// clamp against the immutable anchor).
+const (
+	maxPastTimestampWindow   = 365 * 24 * time.Hour
+	maxFutureTimestampWindow = 24 * time.Hour
+)
+
+// partitionSafeTimestamp bounds a decoded payload timestamp to
+// [anchor-maxPast, anchor+maxFuture], clamping out-of-window values to anchor.
+// The anchor is the raw event's STORED envelope time: already partition-safe
+// (din clamps it at write) and immutable at rest, so a crash-replay re-decode
+// of the same raw row clamps to the identical value and the
+// (cloud_event_id, name, timestamp) anti-join (antiJoinInsert) still collapses
+// the rows. Anchoring to wall-clock now() would break replay idempotency: each
+// replay would store a different timestamp and the anti-join would miss.
+func partitionSafeTimestamp(ts, anchor time.Time) time.Time {
+	if ts.Before(anchor.Add(-maxPastTimestampWindow)) || ts.After(anchor.Add(maxFutureTimestampWindow)) {
+		return anchor
+	}
+	return ts
+}
+
 var (
 	errFutureTimestamp = errors.New("future timestamp")
 	errLatLongMismatch = errors.New("latitude and longitude mismatch")
@@ -111,7 +142,9 @@ func signalRowFromVSS(rawEvent *cloudevent.RawEvent, sig *vss.Signal) SignalRow 
 		Subject:       rawEvent.Subject,
 		SubjectBucket: int32(duck.HashBucket(rawEvent.Subject)),
 		Name:          sig.Data.Name,
-		Timestamp:     sig.Data.Timestamp.UTC().Truncate(time.Microsecond),
+		// Clamped to the stored envelope time so broken-clock payloads can't
+		// mint unmergeable ancient day-partitions — see partitionSafeTimestamp.
+		Timestamp: partitionSafeTimestamp(sig.Data.Timestamp, rawEvent.Time).UTC().Truncate(time.Microsecond),
 		Source:        rawEvent.Source,
 		Producer:      rawEvent.Producer,
 		CloudEventID:  cloudEventID,
@@ -144,7 +177,8 @@ func eventRowFromVSS(rawEvent *cloudevent.RawEvent, ev *vss.Event) EventRow {
 		Type:          cmp.Or(ev.Type, cloudevent.TypeEvent),
 		DataVersion:   cmp.Or(ev.DataVersion, rawEvent.DataVersion),
 		Name:          ev.Data.Name,
-		Timestamp:     ev.Data.Timestamp.UTC().Truncate(time.Microsecond),
+		// Same clamp as signalRowFromVSS — see partitionSafeTimestamp.
+		Timestamp: partitionSafeTimestamp(ev.Data.Timestamp, rawEvent.Time).UTC().Truncate(time.Microsecond),
 		DurationNs:    ev.Data.DurationNs,
 		Metadata:      ev.Data.Metadata,
 		Tags:          tags,
