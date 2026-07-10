@@ -369,6 +369,55 @@ func (m *DuckLakeMaterializer) ensureSchema(ctx context.Context) error {
 	if err := m.migrateLatestSort(ctx); err != nil {
 		return err
 	}
+	// R3 #14: refuse to write into a catalog bucketed differently than this binary.
+	return m.ensureLayoutGuard(ctx)
+}
+
+// ensureLayoutGuard stamps the catalog with this binary's subject_bucket count
+// on first boot and refuses to start against a catalog stamped differently
+// (scale review R3 #14). The bucketing (duck.NumLatestBuckets, FNV-1a mod 256)
+// is baked into every at-rest subject_bucket value AND every read predicate;
+// a writer compiled with a different count would land rows in buckets no
+// query ever probes — silent data invisibility, not an error. Changing the
+// bucket count therefore requires an explicit full-rewrite migration
+// (re-stamp + rewrite subject_bucket on signals/events/_latest, coordinated
+// with din + every query pod), never a config flip; this guard turns the
+// silent corruption into a boot-time FATAL that names the mismatch.
+func (m *DuckLakeMaterializer) ensureLayoutGuard(ctx context.Context) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS meta.dq_layout (key VARCHAR, value VARCHAR)`,
+		fmt.Sprintf("INSERT INTO meta.dq_layout (key, value) "+
+			"SELECT 'num_latest_buckets', '%d' WHERE NOT EXISTS "+
+			"(SELECT 1 FROM meta.dq_layout WHERE key = 'num_latest_buckets')", duck.NumLatestBuckets),
+	}
+	// Same concurrent-bootstrap conflict retry as the schema statements above.
+	for _, s := range stmts {
+		var err error
+		for attempt := 0; attempt < 5; attempt++ {
+			if _, err = m.db.ExecContext(ctx, s); err == nil || !isCommitConflict(err) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("ensuring layout stamp: %w", err)
+		}
+	}
+	var stamped string
+	if err := m.db.QueryRowContext(ctx,
+		"SELECT value FROM meta.dq_layout WHERE key = 'num_latest_buckets'").Scan(&stamped); err != nil {
+		return fmt.Errorf("reading layout stamp: %w", err)
+	}
+	if want := fmt.Sprintf("%d", duck.NumLatestBuckets); stamped != want {
+		return fmt.Errorf("catalog is bucketed with num_latest_buckets=%s but this binary uses %s: "+
+			"refusing to write (rows would land in buckets reads never probe); "+
+			"re-bucketing requires a full-rewrite migration of subject_bucket across "+
+			"lake.signals/events/_latest coordinated with din and all query pods", stamped, want)
+	}
 	return nil
 }
 
