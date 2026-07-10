@@ -10,6 +10,7 @@ import (
 
 	"github.com/99designs/gqlgen/graphql"
 	"github.com/DIMO-Network/dq/internal/graph/model"
+	"github.com/DIMO-Network/dq/internal/service/duck"
 	"github.com/DIMO-Network/dq/internal/service/qtypes"
 	"github.com/DIMO-Network/model-garage/pkg/schema"
 	"github.com/DIMO-Network/model-garage/pkg/vss"
@@ -32,7 +33,7 @@ type Backend interface {
 	GetAllLatestSignals(ctx context.Context, subject string, filter *model.SignalFilter) ([]*vss.Signal, error)
 	GetAvailableSignals(ctx context.Context, subject string, filter *model.SignalFilter) ([]string, error)
 	GetSignalSummaries(ctx context.Context, subject string, filter *model.SignalFilter) ([]*model.SignalDataSummary, error)
-	GetEvents(ctx context.Context, subject string, from, to time.Time, filter *model.EventFilter) ([]*vss.Event, error)
+	GetEvents(ctx context.Context, subject string, from, to time.Time, filter *model.EventFilter, limit int) ([]*vss.Event, error)
 	GetEventCounts(ctx context.Context, subject string, from, to time.Time, eventNames []string) ([]*qtypes.EventCount, error)
 	GetEventCountsForRanges(ctx context.Context, subject string, ranges []qtypes.TimeRange, eventNames []string) ([]*qtypes.EventCountForRange, error)
 	GetEventSummaries(ctx context.Context, subject string) ([]*qtypes.EventSummary, error)
@@ -225,12 +226,16 @@ func (r *Repository) GetDataSummary(ctx context.Context, subject string, filter 
 	}, nil
 }
 
-// GetEvents returns the events for the given DID, from, to and filter.
-func (r *Repository) GetEvents(ctx context.Context, did string, from, to time.Time, filter *model.EventFilter) ([]*model.Event, error) {
+// GetEvents returns up to limit events for the given DID, from, to and
+// filter, newest first. The limit is clamped server-side (R3 #4): nil/zero
+// falls back to duck.DefaultEventQueryLimit and anything above
+// duck.MaxEventQueryLimit is capped, so the query is never unbounded. A
+// truncated caller pages by moving `to` below the oldest returned timestamp.
+func (r *Repository) GetEvents(ctx context.Context, did string, from, to time.Time, filter *model.EventFilter, limit *int) ([]*model.Event, error) {
 	if err := validateEventArgs(did, from, to, filter); err != nil {
 		return nil, errorhandler.NewBadRequestError(ctx, err)
 	}
-	allEvents, err := r.query.GetEvents(ctx, did, from, to, filter)
+	allEvents, err := r.query.GetEvents(ctx, did, from, to, filter, duck.ClampEventLimit(limit))
 	if err != nil {
 		return nil, handleDBError(ctx, err)
 	}

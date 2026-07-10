@@ -42,7 +42,7 @@ func (f *fakeBackend) GetSignalSummaries(context.Context, string, *model.SignalF
 	return nil, nil
 }
 
-func (f *fakeBackend) GetEvents(context.Context, string, time.Time, time.Time, *model.EventFilter) ([]*vss.Event, error) {
+func (f *fakeBackend) GetEvents(context.Context, string, time.Time, time.Time, *model.EventFilter, int) ([]*vss.Event, error) {
 	return nil, nil
 }
 

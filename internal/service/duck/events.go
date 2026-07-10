@@ -12,10 +12,37 @@ import (
 	"github.com/DIMO-Network/model-garage/pkg/vss"
 )
 
-// GetEvents returns events for a subject in [from, to), newest first, over the
-// deduped decoded events in the DuckLake catalog (lake.events).
-func (q *Queries) GetEvents(ctx context.Context, subject string, from, to time.Time, filter *model.EventFilter) ([]*vss.Event, error) {
+// Event query row bounds (scale review R3 #4). GetEvents was the one
+// materializing read with no LIMIT: a from=2020 window on a high-rate event
+// producer sorted + window-deduped millions of rows inside DuckDB (the QUALIFY
+// dedup blocks Top-N pushdown), pinned 1 of the 6 pooled connections for the
+// whole scan, then landed the full set on the Go heap in one unary response.
+// Newest rows win under the cap (ORDER BY timestamp DESC), so a truncated
+// caller pages exactly by moving `to` below the oldest returned timestamp.
+const (
+	DefaultEventQueryLimit = 1000
+	MaxEventQueryLimit     = 10000
+)
+
+// ClampEventLimit maps a client-supplied limit into (0, MaxEventQueryLimit]:
+// nil/zero/negative fall back to the default (never unbounded), oversized
+// clamps to the max. Exposed for the repository layer and its tests.
+func ClampEventLimit(limit *int) int {
+	if limit == nil || *limit <= 0 {
+		return DefaultEventQueryLimit
+	}
+	return min(*limit, MaxEventQueryLimit)
+}
+
+// GetEvents returns up to limit events for a subject in [from, to), newest
+// first, over the deduped decoded events in the DuckLake catalog
+// (lake.events). limit<=0 applies DefaultEventQueryLimit — the query is never
+// unbounded (see the const doc above).
+func (q *Queries) GetEvents(ctx context.Context, subject string, from, to time.Time, filter *model.EventFilter, limit int) ([]*vss.Event, error) {
 	events := []*vss.Event{}
+	if limit <= 0 {
+		limit = DefaultEventQueryLimit
+	}
 
 	conds := []string{
 		// subject_bucket pruning lives inside LakeEventsDeduped (B1).
@@ -27,13 +54,11 @@ func (q *Queries) GetEvents(ctx context.Context, subject string, from, to time.T
 	conds, args = appendEventFilterConds(conds, args, filter)
 
 	// tags is a parquet list; serialize to JSON in SQL so it round-trips
-	// through database/sql as a plain string. No LIMIT: GetEvents
-	// returns every matching event and the GraphQL Events query exposes no
-	// limit/cursor, so a silent cap would lose data. The real
-	// blow-up risk — a fleet-wide scan — is removed by the subject_bucket prune
-	// above; a single vehicle's events over the window stay bounded by its activity.
+	// through database/sql as a plain string. The subject_bucket prune inside
+	// LakeEventsDeduped bounds the scan to one vehicle; the LIMIT bounds the
+	// materialized result (R3 #4).
 	stmt := "SELECT name, source, timestamp, duration_ns, metadata, CAST(to_json(tags) AS VARCHAR) FROM " + LakeEventsDeduped(subject) +
-		" WHERE " + strings.Join(conds, " AND ") + " ORDER BY timestamp DESC"
+		" WHERE " + strings.Join(conds, " AND ") + " ORDER BY timestamp DESC LIMIT " + fmt.Sprintf("%d", limit)
 
 	rows, err := q.svc.db.QueryContext(ctx, stmt, args...)
 	if err != nil {

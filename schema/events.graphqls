@@ -19,6 +19,12 @@ extend type Query {
     filter is the filter to apply to the events.
     """
     filter: EventFilter
+    """
+    limit caps the number of events returned, newest first (default 1000,
+    max 10000). A response of exactly `limit` rows may be truncated; page by
+    moving `to` below the oldest returned timestamp.
+    """
+    limit: Int = 1000
   ): [Event!]
     @requiresVehicleToken
     @requiresAllOfPrivileges(

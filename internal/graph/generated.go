@@ -133,7 +133,7 @@ type ComplexityRoot struct {
 		CloudEvents              func(childComplexity int, subject string, limit *int, filter *model.CloudEventFilter) int
 		DailyActivity            func(childComplexity int, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, timezone *string) int
 		DataSummary              func(childComplexity int, subject string, filter *model.SignalFilter) int
-		Events                   func(childComplexity int, subject string, from time.Time, to time.Time, filter *model.EventFilter) int
+		Events                   func(childComplexity int, subject string, from time.Time, to time.Time, filter *model.EventFilter, limit *int) int
 		LatestCloudEvent         func(childComplexity int, subject string, filter *model.CloudEventFilter) int
 		Segments                 func(childComplexity int, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, limit *int, after *time.Time) int
 		Signals                  func(childComplexity int, subject string, interval string, from time.Time, to time.Time, filter *model.SignalFilter) int
@@ -441,7 +441,7 @@ type QueryResolver interface {
 	LatestCloudEvent(ctx context.Context, subject string, filter *model.CloudEventFilter) (*CloudEventWrapper, error)
 	CloudEvents(ctx context.Context, subject string, limit *int, filter *model.CloudEventFilter) ([]*CloudEventWrapper, error)
 	AvailableCloudEventTypes(ctx context.Context, subject string, filter *model.CloudEventFilter) ([]*model.CloudEventTypeSummary, error)
-	Events(ctx context.Context, subject string, from time.Time, to time.Time, filter *model.EventFilter) ([]*model.Event, error)
+	Events(ctx context.Context, subject string, from time.Time, to time.Time, filter *model.EventFilter, limit *int) ([]*model.Event, error)
 	Segments(ctx context.Context, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, limit *int, after *time.Time) ([]*model.Segment, error)
 	DailyActivity(ctx context.Context, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, timezone *string) ([]*model.DailyActivity, error)
 }
@@ -966,7 +966,7 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 			return 0, false
 		}
 
-		return e.ComplexityRoot.Query.Events(childComplexity, args["subject"].(string), args["from"].(time.Time), args["to"].(time.Time), args["filter"].(*model.EventFilter)), true
+		return e.ComplexityRoot.Query.Events(childComplexity, args["subject"].(string), args["from"].(time.Time), args["to"].(time.Time), args["filter"].(*model.EventFilter), args["limit"].(*int)), true
 
 	case "Query.latestCloudEvent":
 		if e.ComplexityRoot.Query.LatestCloudEvent == nil {
@@ -3797,6 +3797,12 @@ extend type Query {
     filter is the filter to apply to the events.
     """
     filter: EventFilter
+    """
+    limit caps the number of events returned, newest first (default 1000,
+    max 10000). A response of exactly ` + "`" + `limit` + "`" + ` rows may be truncated; page by
+    moving ` + "`" + `to` + "`" + ` below the oldest returned timestamp.
+    """
+    limit: Int = 1000
   ): [Event!]
     @requiresVehicleToken
     @requiresAllOfPrivileges(
@@ -6110,6 +6116,11 @@ func (ec *executionContext) field_Query_events_args(ctx context.Context, rawArgs
 		return nil, err
 	}
 	args["filter"] = arg3
+	arg4, err := graphql.ProcessArgField(ctx, rawArgs, "limit", ec.unmarshalOInt2ᚖint)
+	if err != nil {
+		return nil, err
+	}
+	args["limit"] = arg4
 	return args, nil
 }
 
@@ -10649,7 +10660,7 @@ func (ec *executionContext) _Query_events(ctx context.Context, field graphql.Col
 		ec.fieldContext_Query_events,
 		func(ctx context.Context) (any, error) {
 			fc := graphql.GetFieldContext(ctx)
-			return ec.Resolvers.Query().Events(ctx, fc.Args["subject"].(string), fc.Args["from"].(time.Time), fc.Args["to"].(time.Time), fc.Args["filter"].(*model.EventFilter))
+			return ec.Resolvers.Query().Events(ctx, fc.Args["subject"].(string), fc.Args["from"].(time.Time), fc.Args["to"].(time.Time), fc.Args["filter"].(*model.EventFilter), fc.Args["limit"].(*int))
 		},
 		func(ctx context.Context, next graphql.Resolver) graphql.Resolver {
 			directive0 := next
