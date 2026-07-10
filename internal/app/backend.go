@@ -102,7 +102,15 @@ func newQueryBackend(settings *config.Settings, logger zerolog.Logger) (reposito
 	}
 	// Reads and segment detection both come from the DuckLake catalog. Return
 	// duckSvc so the caller can share it with newEventService.
-	return repositories.ComposeBackend(duck.NewLakeQueries(duckSvc), duck.NewLakeSegments(duckSvc)), duckSvc, closeDuck(duckSvc, logger), nil
+	queries := duck.NewLakeQueries(duckSvc)
+	if settings.SourceFilterLookback != "" {
+		lb, err := time.ParseDuration(settings.SourceFilterLookback)
+		if err != nil || lb < 0 {
+			return nil, nil, nil, fmt.Errorf("invalid SOURCE_FILTER_LOOKBACK %q: %w", settings.SourceFilterLookback, err)
+		}
+		queries = queries.WithSourceFilterLookback(lb)
+	}
+	return repositories.ComposeBackend(queries, duck.NewLakeSegments(duckSvc)), duckSvc, closeDuck(duckSvc, logger), nil
 }
 
 // newEventService builds the DuckLake cloudevent fetch backend (lake.raw_events).

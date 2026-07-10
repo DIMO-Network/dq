@@ -96,6 +96,11 @@ type Settings struct {
 	// data path (DUCKLAKE_DATA_PATH). Empty falls back to S3Endpoint (see
 	// LakeS3Endpoint) — set it only when the lake store differs from the blob store.
 	DuckDBS3Endpoint string `yaml:"DUCKDB_S3_ENDPOINT"`
+	// SourceFilterLookback floors the source-filtered latest/summary fallback
+	// scans (scale review R3 #9): source-filtered metadata endpoints reflect
+	// the trailing window instead of full history. Duration string; empty
+	// applies duck.DefaultSourceFilterLookback (90d), "0" disables the floor.
+	SourceFilterLookback string `yaml:"SOURCE_FILTER_LOOKBACK"`
 	// Materializer (post-fact decode loop: din raw_events -> decoded lake tables).
 	MaterializerEnabled      bool   `yaml:"MATERIALIZER_ENABLED"`
 	MaterializerPollInterval string `yaml:"MATERIALIZER_POLL_INTERVAL"`
