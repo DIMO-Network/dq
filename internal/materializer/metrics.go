@@ -56,6 +56,15 @@ var (
 	// subject_bucket dirtied since the last flush, run OFF the decode commit. This
 	// gauge makes its growth with history visible (the SR-1 incremental-merge
 	// follow-up would make it O(batch)).
+	// rollupRebuildRunning is 1 while an O(history) full-base rollup rebuild
+	// (LAKE_REBUILD_ROLLUP_ON_BOOT or a dirty-set overflow escalation) runs on
+	// the decode goroutine (R3 #20). Decode lag grows for the rebuild's
+	// duration; this gauge lets dashboards/alerts distinguish "rebuilding"
+	// from "wedged" and page on unexpectedly long rebuilds.
+	rollupRebuildRunning = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "dq_materializer_rollup_rebuild_running",
+		Help: "1 while a full-base rollup rebuild is running on the decode goroutine.",
+	})
 	rollupRefreshSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "dq_materializer_rollup_refresh_seconds",
 		Help: "Wall-clock of the most recent signals_latest rollup flush (bucket-partitioned recompute of dirty buckets).",
@@ -144,7 +153,7 @@ func registerMetrics() {
 			rollupFlushErrorsTotal, eventRollupRefreshSeconds, eventRollupFlushErrorsTotal,
 			cursorResetsTotal, cursorSnapshotID,
 			headSnapshotID, cursorResetGap, blobMissingTotal, blobPoisonTotal,
-			progressReportErrorsTotal,
+			progressReportErrorsTotal, rollupRebuildRunning,
 		)
 	})
 }
@@ -179,4 +188,13 @@ func observeLakeLagAt(oldest time.Time) {
 		return
 	}
 	lagSeconds.WithLabelValues(lakeMetricType).Set(time.Since(oldest).Seconds())
+}
+
+// trackRollupRebuild wraps a full-base rollup rebuild with the
+// rebuild-running gauge (R3 #20), guaranteeing the gauge drops back to 0 on
+// any exit path so a failed rebuild can never leave a stuck 1.
+func trackRollupRebuild(fn func() error) error {
+	rollupRebuildRunning.Set(1)
+	defer rollupRebuildRunning.Set(0)
+	return fn()
 }

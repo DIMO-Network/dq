@@ -2286,12 +2286,14 @@ func (m *DuckLakeMaterializer) recomputeSubjects(ctx context.Context, bucket int
 // instead of materializing the whole-table QUALIFY window at once. Safe to run
 // while the single-writer materializer is offline.
 func (m *DuckLakeMaterializer) RecomputeRollup(ctx context.Context) error {
-	buckets := make([]int, duck.NumLatestBuckets)
-	for i := range buckets {
-		buckets[i] = i
-	}
-	_, err := m.recomputeBuckets(ctx, buckets)
-	return err
+	return trackRollupRebuild(func() error { // R3 #20: observable rebuild-in-progress
+		buckets := make([]int, duck.NumLatestBuckets)
+		for i := range buckets {
+			buckets[i] = i
+		}
+		_, err := m.recomputeBuckets(ctx, buckets)
+		return err
+	})
 }
 
 // recomputeBuckets DELETEs+recomputes lake.signals_latest for each given
@@ -2434,6 +2436,12 @@ func (m *DuckLakeMaterializer) recomputeEventSubjects(ctx context.Context, bucke
 // The events analogue of RecomputeRollup — the disaster-recovery / first-create
 // backfill path (LAKE_REBUILD_ROLLUP_ON_BOOT, and the events_latest migration).
 func (m *DuckLakeMaterializer) RecomputeEventRollup(ctx context.Context) error {
+	return trackRollupRebuild(func() error { // R3 #20: observable rebuild-in-progress
+		return m.recomputeEventRollupAll(ctx)
+	})
+}
+
+func (m *DuckLakeMaterializer) recomputeEventRollupAll(ctx context.Context) error {
 	for b := 0; b < duck.NumLatestBuckets; b++ {
 		if err := ctx.Err(); err != nil {
 			return err

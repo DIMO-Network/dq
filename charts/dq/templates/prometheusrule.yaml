@@ -64,6 +64,25 @@ spec:
               Raw cloudevents are arriving faster than the materializer
               decodes them ({{ "{{ $labels.type }}" }}). Queries serve stale
               data; din's snapshot expiry is also held back by this consumer floor.
+        - alert: DQMaterializerRebuildLong
+          # R3 #20: a full-base rollup rebuild (LAKE_REBUILD_ROLLUP_ON_BOOT or a
+          # dirty-set overflow escalation) runs on the decode goroutine — decode
+          # lag grows for its whole duration while the pod stays Ready. The gauge
+          # distinguishes "rebuilding" from "wedged"; page only when a rebuild
+          # runs far past the expected worst case.
+          expr: max(dq_materializer_rollup_rebuild_running) == 1
+          for: 2h
+          labels:
+            severity: warning
+          annotations:
+            summary: full rollup rebuild running for over 2h
+            description: >-
+              An O(history) signals_latest/events_latest rebuild has been
+              running for over 2 hours on the single decode goroutine. Decode
+              lag grows for its entire duration (DQMaterializerDecodeLag will
+              follow). Check whether the rebuild is progressing or the
+              materializer should be restarted without
+              LAKE_REBUILD_ROLLUP_ON_BOOT.
         - alert: DQMaterializerStalled
           # Label algebra matters here (H1): bare `and` intersects on ALL labels,
           # and rate() over a differently-labeled counter never matches an
