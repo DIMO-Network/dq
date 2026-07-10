@@ -118,6 +118,9 @@ type DuckLakeMaterializer struct {
 	// maxRowsPerWindow. <= 0 disables that bound (the other still applies).
 	windowByteBudget int64
 	maxRowsPerWindow int
+	// maxDaysPerWindow bounds the distinct UTC days one write txn touches
+	// (R3 #13, see splitBatchByDaySpan). <= 0 disables the split.
+	maxDaysPerWindow int
 	// windowCommitHook is a TEST-ONLY seam: called with the 0-based index after each
 	// INTERMEDIATE window commits (never for the final cursor-advancing commit). Returning
 	// an error aborts the pass after that window is durable but before the cursor advances,
@@ -185,6 +188,7 @@ func NewDuckLakeMaterializer(ctx context.Context, db *sql.DB, log zerolog.Logger
 		db:                 db,
 		log:                log.With().Str("component", "ducklake-materializer").Logger(),
 		maxSnapshotSpan:    defaultMaxSnapshotSpan,
+		maxDaysPerWindow:   defaultMaxDaysPerWindow,
 		dirtySubjects:      map[string]struct{}{},
 		dirtyEventSubjects: map[string]struct{}{},
 		maxDirtySubjects:   defaultMaxDirtySubjects,
@@ -228,6 +232,13 @@ func (m *DuckLakeMaterializer) WithWindowByteBudget(n int64) *DuckLakeMaterializ
 // multi-window pagination of a small snapshot. Returns m.
 func (m *DuckLakeMaterializer) WithMaxRowsPerWindow(n int) *DuckLakeMaterializer {
 	m.maxRowsPerWindow = n
+	return m
+}
+
+// WithMaxDaysPerWindow overrides the distinct-UTC-day bound per write txn
+// (R3 #13, see splitBatchByDaySpan). <= 0 disables the split. Returns m.
+func (m *DuckLakeMaterializer) WithMaxDaysPerWindow(n int) *DuckLakeMaterializer {
+	m.maxDaysPerWindow = n
 	return m
 }
 
@@ -1101,6 +1112,93 @@ func (m *DuckLakeMaterializer) nextWindow(ctx context.Context, from, to int64, a
 // restart re-reads the whole span and the cloud_event_id anti-join collapses the windows
 // that already landed. Returns 0 rawRows (and does NOT touch the cursor) for an empty
 // span, leaving the caller to run the empty-span/caught-up handling.
+// defaultMaxDaysPerWindow bounds the distinct UTC days one write transaction
+// touches (scale review R3 #13). DuckLake writes ≥1 data file per touched
+// (subject_bucket, day) partition per TRANSACTION, so a reconnect-storm window
+// full of multi-week offline backlogs would spray up to 256×D sub-threshold
+// files in one commit — far past the bounded-merge budget. Splitting the
+// window into day-disjoint parts (each riding the existing idempotent
+// intermediate-window path, #1c) caps the fan-out per txn at 256×N while
+// leaving steady-state traffic — which spans 1-2 days — completely alone.
+const defaultMaxDaysPerWindow = 8
+
+// splitBatchByDaySpan splits dec into day-disjoint parts, each touching at
+// most maxDays distinct UTC days (in chronological day order, so each part is
+// partition-dense). Returns dec itself when it already fits (or maxDays<=0) —
+// the common case allocates nothing. The span counters ride ONLY the final
+// part: decodeAndWriteSpan accumulates counts from nextWindow, and the parts
+// of one window must not be double-counted.
+func splitBatchByDaySpan(dec *decodedBatch, maxDays int) []*decodedBatch {
+	if maxDays <= 0 {
+		return []*decodedBatch{dec}
+	}
+	dayOf := func(ts time.Time) int64 {
+		const day = 24 * 60 * 60
+		// Unix seconds / 86400 is a UTC day index (day() partitions are UTC —
+		// both services pin TimeZone='UTC').
+		return ts.Unix() / day
+	}
+	days := map[int64]struct{}{}
+	for i := range dec.signals {
+		days[dayOf(dec.signals[i].Timestamp)] = struct{}{}
+	}
+	for i := range dec.events {
+		days[dayOf(dec.events[i].Timestamp)] = struct{}{}
+	}
+	if len(days) <= maxDays {
+		return []*decodedBatch{dec}
+	}
+
+	// Assign each distinct day to a chunk of maxDays consecutive-by-rank days.
+	sorted := make([]int64, 0, len(days))
+	for d := range days {
+		sorted = append(sorted, d)
+	}
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	chunkOf := make(map[int64]int, len(sorted))
+	for i, d := range sorted {
+		chunkOf[d] = i / maxDays
+	}
+	nChunks := (len(sorted) + maxDays - 1) / maxDays
+
+	parts := make([]*decodedBatch, nChunks)
+	for i := range parts {
+		parts[i] = &decodedBatch{}
+	}
+	for i := range dec.signals {
+		p := parts[chunkOf[dayOf(dec.signals[i].Timestamp)]]
+		p.signals = append(p.signals, dec.signals[i])
+	}
+	for i := range dec.events {
+		p := parts[chunkOf[dayOf(dec.events[i].Timestamp)]]
+		p.events = append(p.events, dec.events[i])
+	}
+	// Counters ride the final part only (see doc above).
+	last := parts[len(parts)-1]
+	last.signalCount, last.eventCount, last.errorCount = dec.signalCount, dec.eventCount, dec.errorCount
+	return parts
+}
+
+// writeSplitWindow writes dec as an intermediate window, split by day span so
+// one backdated flush can't fan out a whole month of partitions in one txn.
+func (m *DuckLakeMaterializer) writeSplitWindow(ctx context.Context, dec *decodedBatch) error {
+	parts := splitBatchByDaySpan(dec, m.maxDaysPerWindow)
+	for i, part := range parts[:len(parts)-1] {
+		if err := m.writeWindow(ctx, part); err != nil {
+			return err
+		}
+		// The caller (decodeAndWriteSpan) fires the crash seam after the LAST
+		// part (its own windowIdx accounting); fire it for the extra split
+		// parts here so a crash between parts is reproducible in tests.
+		if m.windowCommitHook != nil {
+			if err := m.windowCommitHook(-1 - i); err != nil {
+				return err
+			}
+		}
+	}
+	return m.writeWindow(ctx, parts[len(parts)-1])
+}
+
 func (m *DuckLakeMaterializer) decodeAndWriteSpan(ctx context.Context, from, to int64, dec eventDecoder) (spanCounts, error) {
 	var total spanCounts
 	var after rawRowKey
@@ -1123,8 +1221,9 @@ func (m *DuckLakeMaterializer) decodeAndWriteSpan(ctx context.Context, from, to 
 		total.oldest = earlier(total.oldest, c.oldest)
 		if havePending {
 			// The previous window is now known NOT to be the last, so write it as an
-			// intermediate window (idempotent, no cursor advance).
-			if err := m.writeWindow(ctx, pending); err != nil {
+			// intermediate window (idempotent, no cursor advance), day-span-split so a
+			// backdated flush can't fan out a month of partitions in one txn (R3 #13).
+			if err := m.writeSplitWindow(ctx, pending); err != nil {
 				return total, err
 			}
 			if m.windowCommitHook != nil {
@@ -1140,8 +1239,25 @@ func (m *DuckLakeMaterializer) decodeAndWriteSpan(ctx context.Context, from, to 
 	if !havePending {
 		return total, nil // empty span
 	}
-	// The final window advances the cursor, coupled to its insert.
-	if err := m.commit(ctx, pending, from, to); err != nil {
+	// The final window advances the cursor, coupled to its insert. Day-span
+	// splitting applies here too (R3 #13): all parts but the last ride the
+	// idempotent intermediate path; only the LAST part's txn advances the
+	// cursor, preserving "cursor advanced ⟺ every window durable" — a crash
+	// between parts replays from the un-advanced cursor and the anti-join
+	// collapses the parts that already landed.
+	parts := splitBatchByDaySpan(pending, m.maxDaysPerWindow)
+	for _, part := range parts[:len(parts)-1] {
+		if err := m.writeWindow(ctx, part); err != nil {
+			return total, err
+		}
+		if m.windowCommitHook != nil {
+			if err := m.windowCommitHook(windowIdx); err != nil {
+				return total, err
+			}
+		}
+		windowIdx++
+	}
+	if err := m.commit(ctx, parts[len(parts)-1], from, to); err != nil {
 		return total, err
 	}
 	return total, nil
