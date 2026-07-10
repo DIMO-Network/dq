@@ -70,14 +70,16 @@ func TestSignalRowFromVSS_ClampsPayloadTimestampToStoredEnvelopeTime(t *testing.
 	garbage := vss.Signal{Data: vss.SignalData{
 		Name: "speed", Timestamp: time.Date(1970, 1, 1, 0, 0, 1, 0, time.UTC), ValueNumber: 88,
 	}}
-	row := signalRowFromVSS(raw, &garbage)
+	row, clamped := signalRowFromVSS(raw, &garbage)
 	assert.True(t, row.Timestamp.Equal(anchor), "1970 payload timestamp must clamp to the stored envelope time, got %s", row.Timestamp)
+	assert.True(t, clamped, "the clamped flag must report the move (routes the row to the ts-unbounded dedup path)")
 
 	legit := vss.Signal{Data: vss.SignalData{
 		Name: "speed", Timestamp: anchor.AddDate(0, 0, -20), ValueNumber: 44,
 	}}
-	row = signalRowFromVSS(raw, &legit)
+	row, clamped = signalRowFromVSS(raw, &legit)
 	assert.True(t, row.Timestamp.Equal(anchor.AddDate(0, 0, -20)), "in-window payload timestamp must be untouched, got %s", row.Timestamp)
+	assert.False(t, clamped)
 }
 
 func TestEventRowFromVSS_ClampsPayloadTimestampToStoredEnvelopeTime(t *testing.T) {
@@ -88,14 +90,16 @@ func TestEventRowFromVSS_ClampsPayloadTimestampToStoredEnvelopeTime(t *testing.T
 	garbage := vss.Event{Data: vss.EventData{
 		Name: "harshBraking", Timestamp: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC),
 	}}
-	row := eventRowFromVSS(raw, &garbage)
+	row, clamped := eventRowFromVSS(raw, &garbage)
 	assert.True(t, row.Timestamp.Equal(anchor), "2099 payload timestamp must clamp to the stored envelope time, got %s", row.Timestamp)
+	assert.True(t, clamped)
 
 	legit := vss.Event{Data: vss.EventData{
 		Name: "harshBraking", Timestamp: anchor.Add(-time.Hour),
 	}}
-	row = eventRowFromVSS(raw, &legit)
+	row, clamped = eventRowFromVSS(raw, &legit)
 	assert.True(t, row.Timestamp.Equal(anchor.Add(-time.Hour)), "in-window payload timestamp must be untouched, got %s", row.Timestamp)
+	assert.False(t, clamped)
 }
 
 // Replay determinism: the clamp must be a pure function of (payload ts, stored

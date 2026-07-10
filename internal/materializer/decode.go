@@ -65,7 +65,7 @@ var (
 // salvage partial decodes from *convert.ConversionError, prune
 // future/duplicate signals, and merge coordinate pairs into location
 // signals. failed is 1 when the conversion reported errors.
-func (r *Runner) convertSignals(ctx context.Context, rawEvent *cloudevent.RawEvent) (rows []SignalRow, failed int) {
+func (r *Runner) convertSignals(ctx context.Context, rawEvent *cloudevent.RawEvent) (rows, clampedRows []SignalRow, failed int) {
 	signals, err := convertToSignals(ctx, rawEvent.Source, *rawEvent)
 	if err != nil {
 		if convertErr, ok := asConversionError(err); ok {
@@ -75,7 +75,7 @@ func (r *Runner) convertSignals(ctx context.Context, rawEvent *cloudevent.RawEve
 		r.log.Warn().Err(err).Str("source", rawEvent.Source).Msg("signal conversion errors")
 	}
 	if len(signals) == 0 {
-		return nil, failed
+		return nil, nil, failed
 	}
 
 	signals, pruneErr := pruneFutureAndDuplicateSignals(signals)
@@ -86,7 +86,7 @@ func (r *Runner) convertSignals(ctx context.Context, rawEvent *cloudevent.RawEve
 
 	rows = make([]SignalRow, 0, len(signals))
 	for i := range signals {
-		row := signalRowFromVSS(rawEvent, &signals[i])
+		row, clamped := signalRowFromVSS(rawEvent, &signals[i])
 		if !finiteSignalRow(&row) {
 			// A non-finite numeric/location value is garbage that also breaks JSON
 			// serialization of signals_latest when served; drop it and count a
@@ -96,9 +96,46 @@ func (r *Runner) convertSignals(ctx context.Context, rawEvent *cloudevent.RawEve
 				Msg("dropping signal with non-finite value")
 			continue
 		}
+		if clamped {
+			clampedRows = append(clampedRows, row)
+			continue
+		}
 		rows = append(rows, row)
 	}
-	return rows, failed
+	// Post-clamp intra-event dedup (R3 review): pruneFutureAndDuplicateSignals
+	// dedups on RAW (name, timestamp) — a dead-RTC device ticking from epoch
+	// emits same-name readings at distinct raw timestamps that all clamp onto
+	// ONE (name, anchor) key with different values. Collapse them here, LAST
+	// wins: prune sorted ascending by raw timestamp, so last = the latest
+	// reading — deterministic, and the value a live device would report next.
+	clampedRows = dedupClampedSignalRows(clampedRows)
+	return rows, clampedRows, failed
+}
+
+// dedupClampedSignalRows collapses same-(name, timestamp) clamped rows of one
+// event, keeping the last occurrence (see convertSignals).
+func dedupClampedSignalRows(rows []SignalRow) []SignalRow {
+	if len(rows) < 2 {
+		return rows
+	}
+	type key struct {
+		name string
+		ts   time.Time
+	}
+	last := make(map[key]int, len(rows))
+	for i := range rows {
+		last[key{rows[i].Name, rows[i].Timestamp}] = i
+	}
+	if len(last) == len(rows) {
+		return rows
+	}
+	out := rows[:0]
+	for i := range rows {
+		if last[key{rows[i].Name, rows[i].Timestamp}] == i {
+			out = append(out, rows[i])
+		}
+	}
+	return out
 }
 
 // finiteSignalRow reports whether every float in the row is finite. A NaN/Inf
@@ -113,7 +150,7 @@ func isFinite(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) }
 
 // convertEvents decodes one raw events cloudevent into flattened event
 // rows, salvaging partial decodes the same way convertSignals does.
-func (r *Runner) convertEvents(ctx context.Context, rawEvent *cloudevent.RawEvent) (rows []EventRow, failed int) {
+func (r *Runner) convertEvents(ctx context.Context, rawEvent *cloudevent.RawEvent) (rows, clampedRows []EventRow, failed int) {
 	events, err := convertToEvents(ctx, rawEvent.Source, *rawEvent)
 	if err != nil {
 		if convertErr, ok := asConversionError(err); ok {
@@ -125,41 +162,79 @@ func (r *Runner) convertEvents(ctx context.Context, rawEvent *cloudevent.RawEven
 
 	rows = make([]EventRow, 0, len(events))
 	for i := range events {
-		rows = append(rows, eventRowFromVSS(rawEvent, &events[i]))
+		row, clamped := eventRowFromVSS(rawEvent, &events[i])
+		if clamped {
+			clampedRows = append(clampedRows, row)
+			continue
+		}
+		rows = append(rows, row)
 	}
-	return rows, failed
+	// Same post-clamp intra-event dedup as signals (see convertSignals).
+	clampedRows = dedupClampedEventRows(clampedRows)
+	return rows, clampedRows, failed
+}
+
+// dedupClampedEventRows collapses same-(name, timestamp) clamped rows of one
+// event, keeping the last occurrence.
+func dedupClampedEventRows(rows []EventRow) []EventRow {
+	if len(rows) < 2 {
+		return rows
+	}
+	type key struct {
+		name string
+		ts   time.Time
+	}
+	last := make(map[key]int, len(rows))
+	for i := range rows {
+		last[key{rows[i].Name, rows[i].Timestamp}] = i
+	}
+	if len(last) == len(rows) {
+		return rows
+	}
+	out := rows[:0]
+	for i := range rows {
+		if last[key{rows[i].Name, rows[i].Timestamp}] == i {
+			out = append(out, rows[i])
+		}
+	}
+	return out
 }
 
 // signalRowFromVSS flattens a vss.Signal into the decoded parquet schema.
-// Header fields come from the raw event envelope, matching how dis
-// persists decoded signals.
-func signalRowFromVSS(rawEvent *cloudevent.RawEvent, sig *vss.Signal) SignalRow {
+// Header fields come from the raw event envelope, matching how dis persists
+// decoded signals. The second return reports whether the
+// partition clamp moved the timestamp (see partitionSafeTimestamp) — clamped
+// rows take the timestamp-unbounded dedup path (R3 review: the exact-ts
+// anti-join cannot see a pre-clamp at-rest copy of the same reading).
+func signalRowFromVSS(rawEvent *cloudevent.RawEvent, sig *vss.Signal) (SignalRow, bool) {
 	cloudEventID := sig.Data.CloudEventID
 	if cloudEventID == "" {
 		cloudEventID = rawEvent.ID
 	}
+	safeTS := partitionSafeTimestamp(sig.Data.Timestamp, rawEvent.Time)
 	return SignalRow{
 		Subject:       rawEvent.Subject,
 		SubjectBucket: int32(duck.HashBucket(rawEvent.Subject)),
 		Name:          sig.Data.Name,
 		// Clamped to the stored envelope time so broken-clock payloads can't
 		// mint unmergeable ancient day-partitions — see partitionSafeTimestamp.
-		Timestamp: partitionSafeTimestamp(sig.Data.Timestamp, rawEvent.Time).UTC().Truncate(time.Microsecond),
-		Source:        rawEvent.Source,
-		Producer:      rawEvent.Producer,
-		CloudEventID:  cloudEventID,
-		ValueNumber:   sig.Data.ValueNumber,
-		ValueString:   sig.Data.ValueString,
-		LocLat:        sig.Data.ValueLocation.Latitude,
-		LocLon:        sig.Data.ValueLocation.Longitude,
-		LocHDOP:       sig.Data.ValueLocation.HDOP,
-		LocHeading:    sig.Data.ValueLocation.Heading,
-	}
+		Timestamp:    safeTS.UTC().Truncate(time.Microsecond),
+		Source:       rawEvent.Source,
+		Producer:     rawEvent.Producer,
+		CloudEventID: cloudEventID,
+		ValueNumber:  sig.Data.ValueNumber,
+		ValueString:  sig.Data.ValueString,
+		LocLat:       sig.Data.ValueLocation.Latitude,
+		LocLon:       sig.Data.ValueLocation.Longitude,
+		LocHDOP:      sig.Data.ValueLocation.HDOP,
+		LocHeading:   sig.Data.ValueLocation.Heading,
+	}, !safeTS.Equal(sig.Data.Timestamp)
 }
 
-// eventRowFromVSS flattens a vss.Event into the decoded parquet schema
-// with the exact 11 vss.EventToSlice columns.
-func eventRowFromVSS(rawEvent *cloudevent.RawEvent, ev *vss.Event) EventRow {
+// eventRowFromVSS flattens a vss.Event into the decoded parquet schema with
+// the exact 11 vss.EventToSlice columns. The second return reports a clamped
+// timestamp, as in signalRowFromVSS.
+func eventRowFromVSS(rawEvent *cloudevent.RawEvent, ev *vss.Event) (EventRow, bool) {
 	cloudEventID := ev.Data.CloudEventID
 	if cloudEventID == "" {
 		cloudEventID = rawEvent.ID
@@ -168,6 +243,7 @@ func eventRowFromVSS(rawEvent *cloudevent.RawEvent, ev *vss.Event) EventRow {
 	if tags == nil {
 		tags = []string{}
 	}
+	safeTS := partitionSafeTimestamp(ev.Data.Timestamp, rawEvent.Time)
 	return EventRow{
 		Subject:       rawEvent.Subject,
 		SubjectBucket: int32(duck.HashBucket(rawEvent.Subject)),
@@ -178,11 +254,11 @@ func eventRowFromVSS(rawEvent *cloudevent.RawEvent, ev *vss.Event) EventRow {
 		DataVersion:   cmp.Or(ev.DataVersion, rawEvent.DataVersion),
 		Name:          ev.Data.Name,
 		// Same clamp as signalRowFromVSS — see partitionSafeTimestamp.
-		Timestamp: partitionSafeTimestamp(ev.Data.Timestamp, rawEvent.Time).UTC().Truncate(time.Microsecond),
-		DurationNs:    ev.Data.DurationNs,
-		Metadata:      ev.Data.Metadata,
-		Tags:          tags,
-	}
+		Timestamp:  safeTS.UTC().Truncate(time.Microsecond),
+		DurationNs: ev.Data.DurationNs,
+		Metadata:   ev.Data.Metadata,
+		Tags:       tags,
+	}, !safeTS.Equal(ev.Data.Timestamp)
 }
 
 // asConversionError extracts a model-garage ConversionError carrying

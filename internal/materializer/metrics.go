@@ -190,11 +190,36 @@ func observeLakeLagAt(oldest time.Time) {
 	lagSeconds.WithLabelValues(lakeMetricType).Set(time.Since(oldest).Seconds())
 }
 
+// rebuildDepth makes trackRollupRebuild reentrant: the boot path wraps the
+// signals+events rebuilds in ONE outer span (so the gauge cannot dip to 0
+// between them and reset the DQMaterializerRebuildLong `for:` timer), while
+// each Recompute* also self-wraps for its other callers. The gauge reports
+// 1 whenever any rebuild span is open.
+var (
+	rebuildDepth   int64
+	rebuildDepthMu sync.Mutex
+)
+
 // trackRollupRebuild wraps a full-base rollup rebuild with the
 // rebuild-running gauge (R3 #20), guaranteeing the gauge drops back to 0 on
-// any exit path so a failed rebuild can never leave a stuck 1.
+// any exit path so a failed rebuild can never leave a stuck 1. Reentrant —
+// see rebuildDepth.
 func trackRollupRebuild(fn func() error) error {
+	rebuildDepthMu.Lock()
+	rebuildDepth++
 	rollupRebuildRunning.Set(1)
-	defer rollupRebuildRunning.Set(0)
+	rebuildDepthMu.Unlock()
+	defer func() {
+		rebuildDepthMu.Lock()
+		rebuildDepth--
+		if rebuildDepth == 0 {
+			rollupRebuildRunning.Set(0)
+		}
+		rebuildDepthMu.Unlock()
+	}()
 	return fn()
 }
+
+// TrackRollupRebuild is the exported reentrant wrapper for callers outside
+// the package (the boot path wraps both rebuilds in one span).
+func TrackRollupRebuild(fn func() error) error { return trackRollupRebuild(fn) }

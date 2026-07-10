@@ -105,8 +105,11 @@ func newQueryBackend(settings *config.Settings, logger zerolog.Logger) (reposito
 	queries := duck.NewLakeQueries(duckSvc)
 	if settings.SourceFilterLookback != "" {
 		lb, err := time.ParseDuration(settings.SourceFilterLookback)
-		if err != nil || lb < 0 {
+		if err != nil {
 			return nil, nil, nil, fmt.Errorf("invalid SOURCE_FILTER_LOOKBACK %q: %w", settings.SourceFilterLookback, err)
+		}
+		if lb < 0 {
+			return nil, nil, nil, fmt.Errorf("invalid SOURCE_FILTER_LOOKBACK %q: must not be negative", settings.SourceFilterLookback)
 		}
 		queries = queries.WithSourceFilterLookback(lb)
 	}
@@ -307,20 +310,27 @@ func runMaterializerLoop(runner *materializer.Runner, mat *materializer.DuckLake
 		defer close(done)
 		if rebuildRollup {
 			logger.Info().Msg("LAKE_REBUILD_ROLLUP_ON_BOOT set: rebuilding signals_latest + events_latest from full base (may take a while on deep history)")
-			if err := mat.RecomputeRollup(ctx); err != nil {
-				// Non-fatal: log and proceed — crashing here would CrashLoop the
-				// pod; the per-batch recompute still heals active vehicles.
-				logger.Error().Err(err).Msg("signals_latest rebuild failed; continuing with the normal loop")
-			} else {
-				logger.Info().Msg("signals_latest rebuild complete")
-			}
-			// Rebuild the events rollup too (finding #5a); independent of the signals
-			// rebuild so one failing doesn't skip the other.
-			if err := mat.RecomputeEventRollup(ctx); err != nil {
-				logger.Error().Err(err).Msg("events_latest rebuild failed; continuing with the normal loop")
-			} else {
-				logger.Info().Msg("events_latest rebuild complete")
-			}
+			// One outer rebuild span across BOTH rebuilds (R3 #20): each Recompute*
+			// self-wraps too (reentrant), but without the outer span the gauge dips
+			// to 0 between them and a scrape landing on the dip would reset the
+			// DQMaterializerRebuildLong `for:` timer.
+			_ = materializer.TrackRollupRebuild(func() error {
+				if err := mat.RecomputeRollup(ctx); err != nil {
+					// Non-fatal: log and proceed — crashing here would CrashLoop the
+					// pod; the per-batch recompute still heals active vehicles.
+					logger.Error().Err(err).Msg("signals_latest rebuild failed; continuing with the normal loop")
+				} else {
+					logger.Info().Msg("signals_latest rebuild complete")
+				}
+				// Rebuild the events rollup too (finding #5a); independent of the signals
+				// rebuild so one failing doesn't skip the other.
+				if err := mat.RecomputeEventRollup(ctx); err != nil {
+					logger.Error().Err(err).Msg("events_latest rebuild failed; continuing with the normal loop")
+				} else {
+					logger.Info().Msg("events_latest rebuild complete")
+				}
+				return nil
+			})
 		}
 		if err := runner.Run(ctx); err != nil {
 			// Run returns an error only when the decode loop is durably broken (the

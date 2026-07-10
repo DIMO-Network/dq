@@ -326,9 +326,11 @@ func (r *Runner) decodeEvents(ctx context.Context, events []cloudevent.RawEvent)
 // the errgroup wait is informational.
 func (r *Runner) convertJobs(ctx context.Context, dec *decodedBatch, jobs []*cloudevent.RawEvent) {
 	type convResult struct {
-		signals []SignalRow
-		events  []EventRow
-		failed  int
+		signals        []SignalRow
+		events         []EventRow
+		clampedSignals []SignalRow
+		clampedEvents  []EventRow
+		failed         int
 	}
 	results := make([]convResult, len(jobs))
 	conv, convCtx := errgroup.WithContext(ctx)
@@ -348,11 +350,11 @@ func (r *Runner) convertJobs(ctx context.Context, dec *decodedBatch, jobs []*clo
 			}()
 			switch raw.Type {
 			case cloudevent.TypeStatus:
-				rows, failed := r.convertSignals(convCtx, raw)
-				results[i] = convResult{signals: rows, failed: failed}
+				rows, clamped, failed := r.convertSignals(convCtx, raw)
+				results[i] = convResult{signals: rows, clampedSignals: clamped, failed: failed}
 			case cloudevent.TypeEvents:
-				rows, failed := r.convertEvents(convCtx, raw)
-				results[i] = convResult{events: rows, failed: failed}
+				rows, clamped, failed := r.convertEvents(convCtx, raw)
+				results[i] = convResult{events: rows, clampedEvents: clamped, failed: failed}
 			}
 			return nil
 		})
@@ -370,9 +372,11 @@ func (r *Runner) convertJobs(ctx context.Context, dec *decodedBatch, jobs []*clo
 	dec.events = make([]EventRow, 0, totalEvents)
 	for i := range results {
 		dec.signals = append(dec.signals, results[i].signals...)
-		dec.signalCount += len(results[i].signals)
+		dec.clampedSignals = append(dec.clampedSignals, results[i].clampedSignals...)
+		dec.signalCount += len(results[i].signals) + len(results[i].clampedSignals)
 		dec.events = append(dec.events, results[i].events...)
-		dec.eventCount += len(results[i].events)
+		dec.clampedEvents = append(dec.clampedEvents, results[i].clampedEvents...)
+		dec.eventCount += len(results[i].events) + len(results[i].clampedEvents)
 		dec.errorCount += results[i].failed
 	}
 }
@@ -381,6 +385,18 @@ func (r *Runner) convertJobs(ctx context.Context, dec *decodedBatch, jobs []*clo
 type decodedBatch struct {
 	signals []SignalRow
 	events  []EventRow
+	// clampedSignals/clampedEvents carry rows whose payload timestamp the
+	// partition clamp moved to the envelope time (partitionSafeTimestamp).
+	// They are written through a timestamp-UNBOUNDED anti-join keyed on
+	// (subject_bucket, cloud_event_id, name): the exact-timestamp probe the
+	// normal rows use cannot see a pre-clamp at-rest copy of the same reading
+	// (stored under its raw garbage timestamp), so a redelivery across the
+	// clamp deploy — or a BackfillTimeRange over pre-clamp history — would
+	// mint a permanent duplicate the read-path QUALIFY (timestamp-keyed) can
+	// never collapse. Kept separate so the tiny broken-clock population pays
+	// the wider probe and the fleet-wide hot path keeps its day-pruned one.
+	clampedSignals []SignalRow
+	clampedEvents  []EventRow
 
 	signalCount int
 	eventCount  int

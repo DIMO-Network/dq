@@ -98,8 +98,9 @@ type Settings struct {
 	DuckDBS3Endpoint string `yaml:"DUCKDB_S3_ENDPOINT"`
 	// SourceFilterLookback floors the source-filtered latest/summary fallback
 	// scans (scale review R3 #9): source-filtered metadata endpoints reflect
-	// the trailing window instead of full history. Duration string; empty
-	// applies duck.DefaultSourceFilterLookback (90d), "0" disables the floor.
+	// the trailing window instead of full history. Go duration string — day
+	// units are NOT accepted, write hours (90d = "2160h"); empty applies
+	// duck.DefaultSourceFilterLookback (90 days), "0" disables the floor.
 	SourceFilterLookback string `yaml:"SOURCE_FILTER_LOOKBACK"`
 	// Materializer (post-fact decode loop: din raw_events -> decoded lake tables).
 	MaterializerEnabled      bool   `yaml:"MATERIALIZER_ENABLED"`

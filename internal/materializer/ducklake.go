@@ -121,10 +121,15 @@ type DuckLakeMaterializer struct {
 	// maxDaysPerWindow bounds the distinct UTC days one write txn touches
 	// (R3 #13, see splitBatchByDaySpan). <= 0 disables the split.
 	maxDaysPerWindow int
-	// windowCommitHook is a TEST-ONLY seam: called with the 0-based index after each
-	// INTERMEDIATE window commits (never for the final cursor-advancing commit). Returning
-	// an error aborts the pass after that window is durable but before the cursor advances,
-	// deterministically reproducing a crash mid-span. nil in production.
+	// windowCommitHook is a TEST-ONLY seam: called after each INTERMEDIATE
+	// window/part commits (never for the final cursor-advancing commit).
+	// Index convention: plain intermediate windows and final-window split
+	// parts get the running 0-based windowIdx; intermediate-window split
+	// parts (writeSplitWindow) get negative indices (-1-i). Tests should
+	// count invocations or match on sign, not on specific positive values.
+	// Returning an error aborts the pass after that window is durable but
+	// before the cursor advances, deterministically reproducing a crash
+	// mid-span. nil in production.
 	windowCommitHook func(windowIndex int) error
 }
 
@@ -407,16 +412,37 @@ func (m *DuckLakeMaterializer) ensureLayoutGuard(ctx context.Context) error {
 			return fmt.Errorf("ensuring layout stamp: %w", err)
 		}
 	}
-	var stamped string
-	if err := m.db.QueryRowContext(ctx,
-		"SELECT value FROM meta.dq_layout WHERE key = 'num_latest_buckets'").Scan(&stamped); err != nil {
+	// Read EVERY stamp row for the key: two materializers bootstrapping a
+	// fresh catalog concurrently can both pass the NOT EXISTS (DuckLake
+	// appends rarely conflict) and commit two rows. Same-binary duplicates
+	// are benign; a mixed-binary race is exactly the case the guard exists
+	// for, so any row disagreeing with this binary refuses the boot.
+	rows, err := m.db.QueryContext(ctx,
+		"SELECT value FROM meta.dq_layout WHERE key = 'num_latest_buckets'")
+	if err != nil {
 		return fmt.Errorf("reading layout stamp: %w", err)
 	}
-	if want := fmt.Sprintf("%d", duck.NumLatestBuckets); stamped != want {
-		return fmt.Errorf("catalog is bucketed with num_latest_buckets=%s but this binary uses %s: "+
-			"refusing to write (rows would land in buckets reads never probe); "+
-			"re-bucketing requires a full-rewrite migration of subject_bucket across "+
-			"lake.signals/events/_latest coordinated with din and all query pods", stamped, want)
+	defer rows.Close() //nolint:errcheck
+	want := fmt.Sprintf("%d", duck.NumLatestBuckets)
+	found := false
+	for rows.Next() {
+		var stamped string
+		if err := rows.Scan(&stamped); err != nil {
+			return fmt.Errorf("scanning layout stamp: %w", err)
+		}
+		found = true
+		if stamped != want {
+			return fmt.Errorf("catalog is bucketed with num_latest_buckets=%s but this binary uses %s: "+
+				"refusing to write (rows would land in buckets reads never probe); "+
+				"re-bucketing requires a full-rewrite migration of subject_bucket across "+
+				"lake.signals/events/_latest coordinated with din and all query pods", stamped, want)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("reading layout stamp: %w", err)
+	}
+	if !found {
+		return fmt.Errorf("layout stamp missing after seed: meta.dq_layout has no num_latest_buckets row")
 	}
 	return nil
 }
@@ -1085,6 +1111,8 @@ func rawResidentBytes(events []cloudevent.RawEvent) int64 {
 func appendDecoded(dst, src *decodedBatch) {
 	dst.signals = append(dst.signals, src.signals...)
 	dst.events = append(dst.events, src.events...)
+	dst.clampedSignals = append(dst.clampedSignals, src.clampedSignals...)
+	dst.clampedEvents = append(dst.clampedEvents, src.clampedEvents...)
 	dst.signalCount += src.signalCount
 	dst.eventCount += src.eventCount
 	dst.errorCount += src.errorCount
@@ -1194,6 +1222,12 @@ func splitBatchByDaySpan(dec *decodedBatch, maxDays int) []*decodedBatch {
 	for i := range dec.events {
 		days[dayOf(dec.events[i].Timestamp)] = struct{}{}
 	}
+	for i := range dec.clampedSignals {
+		days[dayOf(dec.clampedSignals[i].Timestamp)] = struct{}{}
+	}
+	for i := range dec.clampedEvents {
+		days[dayOf(dec.clampedEvents[i].Timestamp)] = struct{}{}
+	}
 	if len(days) <= maxDays {
 		return []*decodedBatch{dec}
 	}
@@ -1221,6 +1255,14 @@ func splitBatchByDaySpan(dec *decodedBatch, maxDays int) []*decodedBatch {
 	for i := range dec.events {
 		p := parts[chunkOf[dayOf(dec.events[i].Timestamp)]]
 		p.events = append(p.events, dec.events[i])
+	}
+	for i := range dec.clampedSignals {
+		p := parts[chunkOf[dayOf(dec.clampedSignals[i].Timestamp)]]
+		p.clampedSignals = append(p.clampedSignals, dec.clampedSignals[i])
+	}
+	for i := range dec.clampedEvents {
+		p := parts[chunkOf[dayOf(dec.clampedEvents[i].Timestamp)]]
+		p.clampedEvents = append(p.clampedEvents, dec.clampedEvents[i])
 	}
 	// Counters ride the final part only (see doc above).
 	last := parts[len(parts)-1]
@@ -1429,6 +1471,30 @@ func (m *DuckLakeMaterializer) backfillWrite(ctx context.Context, dec *decodedBa
 			return fmt.Errorf("insert events: %w", err)
 		}
 	}
+	// CLAMPED rows go through the timestamp-unbounded anti-join — a backfill
+	// over PRE-CLAMP history re-decodes rows whose at-rest copies sit under
+	// raw garbage timestamps that the exact-timestamp probe cannot see
+	// (deploy-boundary contract; see antiJoinInsertClamped).
+	if len(dec.clampedSignals) > 0 {
+		tmp, err := writeTempParquet(m.tempDir, writeSignalParquet, dec.clampedSignals)
+		if err != nil {
+			return err
+		}
+		cleanup = append(cleanup, tmp)
+		if _, err := tx.ExecContext(ctx, antiJoinInsertClamped("lake.signals", tmp, false)); err != nil {
+			return fmt.Errorf("insert clamped signals: %w", err)
+		}
+	}
+	if len(dec.clampedEvents) > 0 {
+		tmp, err := writeTempParquet(m.tempDir, writeEventParquet, dec.clampedEvents)
+		if err != nil {
+			return err
+		}
+		cleanup = append(cleanup, tmp)
+		if _, err := tx.ExecContext(ctx, antiJoinInsertClamped("lake.events", tmp, false)); err != nil {
+			return fmt.Errorf("insert clamped events: %w", err)
+		}
+	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit backfill: %w", err)
@@ -1437,8 +1503,14 @@ func (m *DuckLakeMaterializer) backfillWrite(ctx context.Context, dec *decodedBa
 	for i := range dec.signals {
 		m.dirtySubjects[dec.signals[i].Subject] = struct{}{}
 	}
+	for i := range dec.clampedSignals {
+		m.dirtySubjects[dec.clampedSignals[i].Subject] = struct{}{}
+	}
 	for i := range dec.events {
 		m.dirtyEventSubjects[dec.events[i].Subject] = struct{}{}
+	}
+	for i := range dec.clampedEvents {
+		m.dirtyEventSubjects[dec.clampedEvents[i].Subject] = struct{}{}
 	}
 	return nil
 }
@@ -1750,6 +1822,40 @@ func (m *DuckLakeMaterializer) insertDecodedSteady(ctx context.Context, tx *sql.
 			return cleanup, fmt.Errorf("insert events: %w", err)
 		}
 	}
+	// CLAMPED rows (see decodedBatch.clampedSignals): same capture->insert->fold
+	// cycle, but through the timestamp-unbounded anti-join so a pre-clamp
+	// at-rest copy of the same reading suppresses the duplicate. The capture
+	// variant keeps count consistent with the suppressed insert.
+	if len(dec.clampedSignals) > 0 {
+		tmp, err := writeTempParquet(m.tempDir, writeSignalParquet, dec.clampedSignals)
+		if err != nil {
+			return cleanup, err
+		}
+		cleanup = append(cleanup, tmp)
+		if !m.backfillMode {
+			if err := m.captureRollupDeltaClamped(ctx, tx, tmp); err != nil {
+				return cleanup, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, antiJoinInsertClamped("lake.signals", tmp, m.backfillMode)); err != nil {
+			return cleanup, fmt.Errorf("insert clamped signals: %w", err)
+		}
+		if !m.backfillMode {
+			if err := m.foldSignalsRollup(ctx, tx, tmp); err != nil {
+				return cleanup, err
+			}
+		}
+	}
+	if len(dec.clampedEvents) > 0 {
+		tmp, err := writeTempParquet(m.tempDir, writeEventParquet, dec.clampedEvents)
+		if err != nil {
+			return cleanup, err
+		}
+		cleanup = append(cleanup, tmp)
+		if _, err := tx.ExecContext(ctx, antiJoinInsertClamped("lake.events", tmp, m.backfillMode)); err != nil {
+			return cleanup, fmt.Errorf("insert clamped events: %w", err)
+		}
+	}
 	return cleanup, nil
 }
 
@@ -1765,6 +1871,9 @@ func (m *DuckLakeMaterializer) markDirtyFromBatch(dec *decodedBatch) {
 		for i := range dec.signals {
 			m.dirtySubjects[dec.signals[i].Subject] = struct{}{}
 		}
+		for i := range dec.clampedSignals {
+			m.dirtySubjects[dec.clampedSignals[i].Subject] = struct{}{}
+		}
 		if len(m.dirtySubjects) > m.maxDirtySubjects {
 			m.dirtySubjects = map[string]struct{}{}
 			m.rollupFullRebuild = true
@@ -1772,6 +1881,9 @@ func (m *DuckLakeMaterializer) markDirtyFromBatch(dec *decodedBatch) {
 	}
 	for i := range dec.events {
 		m.dirtyEventSubjects[dec.events[i].Subject] = struct{}{}
+	}
+	for i := range dec.clampedEvents {
+		m.dirtyEventSubjects[dec.clampedEvents[i].Subject] = struct{}{}
 	}
 	if len(m.dirtyEventSubjects) > m.maxDirtySubjects {
 		m.dirtyEventSubjects = map[string]struct{}{}
@@ -1802,6 +1914,35 @@ WHERE NOT EXISTS (
 GROUP BY b.subject, b.name`, sqlLit(sigParquet))
 	if _, err := tx.ExecContext(ctx, q); err != nil {
 		return fmt.Errorf("capture rollup count delta: %w", err)
+	}
+	return nil
+}
+
+// captureRollupDeltaClamped is captureRollupDelta for the CLAMPED parquet: a
+// clamped row only counts toward lake.signals_latest.count when it will BOTH
+// actually insert (the timestamp-unbounded (subject_bucket, cloud_event_id,
+// name) probe antiJoinInsertClamped uses finds nothing at rest — a pre-clamp
+// garbage-timestamp copy suppresses the insert, so it must suppress the count
+// too) AND add a newly-distinct (subject, name, timestamp) tuple (the read
+// path QUALIFYs on that key). count(DISTINCT timestamp) collapses two
+// different-event clamped rows landing on the same anchor second, matching
+// the read-side collapse.
+func (m *DuckLakeMaterializer) captureRollupDeltaClamped(ctx context.Context, tx *sql.Tx, sigParquet string) error {
+	q := fmt.Sprintf(`CREATE OR REPLACE TEMPORARY TABLE _rollup_delta AS
+SELECT b.subject, b.name, CAST(count(DISTINCT b."timestamp") AS BIGINT) AS delta
+FROM (SELECT DISTINCT subject, name, subject_bucket, "timestamp", cloud_event_id FROM read_parquet(%[1]s)) b
+WHERE NOT EXISTS (
+  SELECT 1 FROM lake.signals s
+  WHERE s.subject_bucket = b.subject_bucket AND s.cloud_event_id = b.cloud_event_id AND s.name = b.name
+)
+AND NOT EXISTS (
+  SELECT 1 FROM lake.signals s
+  WHERE s.subject_bucket = b.subject_bucket AND s.subject = b.subject AND s.name = b.name
+    AND s."timestamp" = b."timestamp"
+)
+GROUP BY b.subject, b.name`, sqlLit(sigParquet))
+	if _, err := tx.ExecContext(ctx, q); err != nil {
+		return fmt.Errorf("capturing clamped rollup delta: %w", err)
 	}
 	return nil
 }
@@ -1884,7 +2025,8 @@ LEFT JOIN _rollup_delta d ON d.subject = a.subject AND d.name = a.name`, sqlLit(
 // anti-join collapses whatever landed. A window with no decoded rows (e.g. all payloads
 // were poison-dropped) is a no-op.
 func (m *DuckLakeMaterializer) writeWindow(ctx context.Context, dec *decodedBatch) error {
-	if len(dec.signals) == 0 && len(dec.events) == 0 {
+	if len(dec.signals) == 0 && len(dec.events) == 0 &&
+		len(dec.clampedSignals) == 0 && len(dec.clampedEvents) == 0 {
 		return nil
 	}
 	var cleanup []string
@@ -2499,6 +2641,33 @@ func antiJoinInsert(table, parquetPath string, tsMin, tsMax time.Time, skipDedup
 			"AND t.cloud_event_id = src.cloud_event_id "+
 			"AND t.name = src.name AND t.timestamp = src.timestamp)",
 		table, sqlLit(parquetPath), sqlTimestampLit(tsMin), sqlTimestampLit(tsMax))
+}
+
+// antiJoinInsertClamped is antiJoinInsert for CLAMPED rows (see
+// decodedBatch.clampedSignals): the dedup probe keys on
+// (subject_bucket, cloud_event_id, name) with NO timestamp condition. A
+// clamped row's at-rest duplicate can sit under EITHER the clamped timestamp
+// (post-clamp replay) OR its raw garbage timestamp (decoded before the clamp
+// shipped, or redelivered across the deploy) — an exact-timestamp probe
+// misses the latter and mints a permanent duplicate the timestamp-keyed read
+// dedup can never collapse. Dropping the timestamp from the key is safe ONLY
+// for clamped rows: post-clamp intra-event dedup (dedupClampedSignalRows)
+// guarantees one clamped row per (cloud_event_id, name), so the key is unique
+// within the batch; normal rows keep the exact probe because one cloudevent
+// legitimately carries the same name at multiple timestamps. The probe cannot
+// day-prune (no timestamp bound) — acceptable: the clamped population is the
+// broken-clock tail, orders of magnitude below the fleet hot path.
+func antiJoinInsertClamped(table, parquetPath string, skipDedup bool) string {
+	if skipDedup {
+		return fmt.Sprintf("INSERT INTO %s SELECT * FROM read_parquet(%s)", table, sqlLit(parquetPath))
+	}
+	return fmt.Sprintf(
+		"INSERT INTO %[1]s SELECT * FROM read_parquet(%[2]s) AS src "+
+			"WHERE NOT EXISTS (SELECT 1 FROM %[1]s AS t "+
+			"WHERE t.subject_bucket = src.subject_bucket "+
+			"AND t.cloud_event_id = src.cloud_event_id "+
+			"AND t.name = src.name)",
+		table, sqlLit(parquetPath))
 }
 
 // sqlTimestampLit renders t as a DuckDB TIMESTAMPTZ literal in UTC, for inlining
