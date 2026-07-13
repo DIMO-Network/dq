@@ -25,7 +25,8 @@ const allowableTimeSkew = 5 * time.Minute
 
 // Decoded-layer partition clamp windows (scale review R3 #2), mirroring din's
 // raw_events partitionSafeTime (din internal/lake/row.go). lake.signals and
-// lake.events are PARTITIONED BY day("timestamp") off the PAYLOAD timestamp,
+// lake.events are PARTITIONED BY year/month/day("timestamp") off the PAYLOAD
+// timestamp,
 // which din's envelope clamp never touches — without this a broken-clock
 // payload (epoch-0 unset RTC, 1980/2019 GPS-week rollover, 2000 factory
 // default, 2099 runaway) mints a permanent singleton day-partition that

@@ -11,7 +11,7 @@ import (
 
 // The decoded-layer clamp (scale review R3 #2) mirrors din's raw_events
 // partitionSafeTime one layer down: lake.signals/lake.events are PARTITIONED BY
-// day("timestamp") off the PAYLOAD timestamp, which din's envelope clamp does
+// year/month/day("timestamp") off the PAYLOAD timestamp, which din's envelope clamp does
 // not touch, so a broken-clock payload (1970/2000/2099) would otherwise mint a
 // permanent unmergeable ancient day-partition. The clamp is anchored to the
 // raw event's STORED envelope time — already partition-safe (din clamps it at
