@@ -68,13 +68,3 @@ func (r *queryResolver) ensureRequestedDIDLinkedToPermissionedSubject(ctx contex
 	}
 	return requestedDIDParsed.String(), nil
 }
-
-// permissionsFromCtx returns the caller's token permissions, or nil when
-// unauthenticated. Lives here (not in a *.resolvers.go file) so gqlgen's
-// resolver regeneration cannot sweep it away.
-func permissionsFromCtx(ctx context.Context) []string {
-	if tok, _ := ctx.Value(ClaimsContextKey{}).(*tokenclaims.Token); tok != nil {
-		return tok.Permissions
-	}
-	return nil
-}
