@@ -185,7 +185,8 @@ func New(settings config.Settings) (*App, error) {
 
 	ok = true // App now owns backendCleanup + stopMaterializer; disarm the deferred cleanup
 	return &App{
-		Handler:       authChain(gqlSrv),
+		// CORS outside the chain: a browser's preflight carries no token.
+		Handler:       CORS(settings.CORSOrigins())(authChain(gqlSrv)),
 		MCPHandler:    authChain(mcpHandler),
 		readyCheck:    readyCheck,
 		eventService:  eventService,
