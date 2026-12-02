@@ -107,6 +107,10 @@ TOKEN_EXCHANGE_ISSUER_URL: xpp
 TOKEN_AUDIENCE: dq
 # Public origin for checking the DPoP proof htu behind a proxy; empty uses the request host.
 PUBLIC_BASE_URL: ""
+# Browser origins allowed to call /query (comma-separated, exactly as a browser
+# sends Origin), e.g. "https://login.dev.dimo.org,http://localhost:3000". dq then
+# answers their CORS preflights itself. Empty sends no CORS headers.
+CORS_ALLOWED_ORIGINS: ""
 
 # Bucket holding din's externalized (>inline-threshold) cloudevent blob payloads,
 # required for externalized-payload reads (the fetch path downloads/presigns blobs

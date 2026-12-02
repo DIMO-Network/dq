@@ -20,9 +20,18 @@ This service accepts the access tokens dauth's `/exchange` mints (design spec §
 }
 ```
 
-Every authenticated request must also carry a `DPoP` header: an RFC 9449 proof for the request's method and URL, with `ath` over the token, signed by the key `cnf.jkt` names (`PUBLIC_BASE_URL` is the origin the proof's `htu` is checked against when dq sits behind a proxy). The token may be presented as `Authorization: DPoP <token>` or `Bearer <token>`.
+Every authenticated request must also carry a `DPoP` header: an RFC 9449 proof for the request's method and URL, with `ath` over the token, signed by the key `cnf.jkt` names (`PUBLIC_BASE_URL` is the origin the proof's `htu` is checked against when dq sits behind a proxy). The token may be presented as `Authorization: DPoP <token>` or `Bearer <token>`. Browsers on the origins in `CORS_ALLOWED_ORIGINS` (comma-separated, e.g. `https://login.dev.dimo.org,http://localhost:3000`) may call `/query` directly: dq answers their preflights and allows the `Authorization`, `Content-Type` and `DPoP` headers.
 
-A query's `subject` must be a grant subject, and each field's privileges (`@requiresAllOfPrivileges`, `@requiresOneOfPrivilege`) must be abilities the token holds for it. A grant's `windows` are the data timestamps its abilities may read: a query with `from`/`to` is clamped to the union of the subject's windows, a query with nothing covered is refused, and a query that straddles a gap in coverage is refused with the covered ranges named, so the caller splits it. A field's own abilities must then cover the whole clamped range; a read with no range (latest, snapshot, summary) needs the ability to cover the current time. Cloud-event reads take `raw:read` and have `after`/`before` clamped the same way. The fetch gRPC port takes the same token as a bearer without the DPoP check and scopes each read to the subjects it names.
+A query's `subject` must be a grant subject, and each field's privileges (`@requiresAllOfPrivileges`, `@requiresOneOfPrivilege`) must be abilities the token holds for it. A grant's `windows` are the data timestamps its abilities may read: a query with `from`/`to` is clamped to the union of the subject's windows, a query with nothing covered is refused, and a query that straddles a gap in coverage is refused with the covered ranges named, so the caller splits it. A field's own abilities must then cover the whole clamped range; a read with no range (latest, snapshot, summary) needs the ability to cover the current time. Cloud-event reads take `raw:read` and have `after`/`before` clamped the same way. `documents:read` also serves them when the filter names only `dimo.document.*` types, so a v2 car's controller reads the car's details, its latest `dimo.document.thing.definition`:
+
+```graphql
+latestCloudEvent(subject: "did:dimo:…", filter: {type: "dimo.document.thing.definition"}) {
+  header { id type subject source producer time }
+  data
+}
+```
+
+`latestCloudEvent` is null when nothing matches. The fetch gRPC port takes the same token as a bearer without the DPoP check and scopes each read to the subjects it names.
 
 ## Migrating
 

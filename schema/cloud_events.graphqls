@@ -81,12 +81,18 @@ input CloudEventFilter {
 
 extend type Query {
   """
-  Latest full cloud event matching the given subject DID and optional filter.
+  Latest full cloud event matching the given subject DID and optional filter,
+  or null when none does.
+
+  Needs raw:read for the subject, or documents:read when the filter names only
+  dimo.document.* types: a v2 car's details are its latest
+  dimo.document.thing.definition, which its controller reads with
+  filter: {type: "dimo.document.thing.definition"}.
   """
-  latestCloudEvent(subject: String!, filter: CloudEventFilter): CloudEvent!
+  latestCloudEvent(subject: String!, filter: CloudEventFilter): CloudEvent
     @mcpTool(
       name: "get_latest_cloud_event"
-      description: "Get the latest full CloudEvent (header + JSON payload) for a subject DID, optionally filtered. Returns dataUrl (presigned S3 link) for large binary payloads instead of inlining them."
+      description: "Get the latest full CloudEvent (header + JSON payload) for a subject DID, optionally filtered, or null when none matches. Returns dataUrl (presigned S3 link) for large binary payloads instead of inlining them."
       selection: "header { type source subject id time producer } data dataUrl"
     )
 

@@ -3867,12 +3867,18 @@ input CloudEventFilter {
 
 extend type Query {
   """
-  Latest full cloud event matching the given subject DID and optional filter.
+  Latest full cloud event matching the given subject DID and optional filter,
+  or null when none does.
+
+  Needs raw:read for the subject, or documents:read when the filter names only
+  dimo.document.* types: a v2 car's details are its latest
+  dimo.document.thing.definition, which its controller reads with
+  filter: {type: "dimo.document.thing.definition"}.
   """
-  latestCloudEvent(subject: String!, filter: CloudEventFilter): CloudEvent!
+  latestCloudEvent(subject: String!, filter: CloudEventFilter): CloudEvent
     @mcpTool(
       name: "get_latest_cloud_event"
-      description: "Get the latest full CloudEvent (header + JSON payload) for a subject DID, optionally filtered. Returns dataUrl (presigned S3 link) for large binary payloads instead of inlining them."
+      description: "Get the latest full CloudEvent (header + JSON payload) for a subject DID, optionally filtered, or null when none matches. Returns dataUrl (presigned S3 link) for large binary payloads instead of inlining them."
       selection: "header { type source subject id time producer } data dataUrl"
     )
 
@@ -11019,9 +11025,9 @@ func (ec *executionContext) _Query_latestCloudEvent(ctx context.Context, field g
 			return ec.Resolvers.Query().LatestCloudEvent(ctx, fc.Args["subject"].(string), fc.Args["filter"].(*model.CloudEventFilter))
 		},
 		nil,
-		ec.marshalNCloudEvent2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapper,
+		ec.marshalOCloudEvent2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapper,
 		true,
-		true,
+		false,
 	)
 }
 
@@ -30995,16 +31001,13 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 		case "latestCloudEvent":
 			field := field
 
-			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
 				defer func() {
 					if r := recover(); r != nil {
 						ec.Error(ctx, ec.Recover(ctx, r))
 					}
 				}()
 				res = ec._Query_latestCloudEvent(ctx, field)
-				if res == graphql.Null {
-					atomic.AddUint32(&fs.Invalids, 1)
-				}
 				return res
 			}
 
@@ -36028,10 +36031,6 @@ func (ec *executionContext) marshalNBoolean2bool(ctx context.Context, sel ast.Se
 	return res
 }
 
-func (ec *executionContext) marshalNCloudEvent2githubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapper(ctx context.Context, sel ast.SelectionSet, v CloudEventWrapper) graphql.Marshaler {
-	return ec._CloudEvent(ctx, sel, &v)
-}
-
 func (ec *executionContext) marshalNCloudEvent2ᚕᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapperᚄ(ctx context.Context, sel ast.SelectionSet, v []*CloudEventWrapper) graphql.Marshaler {
 	ret := graphql.MarshalSliceConcurrently(ctx, len(v), 0, false, func(ctx context.Context, i int) graphql.Marshaler {
 		fc := graphql.GetFieldContext(ctx)
@@ -36732,6 +36731,13 @@ func (ec *executionContext) marshalOBoolean2ᚖbool(ctx context.Context, sel ast
 	_ = ctx
 	res := graphql.MarshalBoolean(*v)
 	return res
+}
+
+func (ec *executionContext) marshalOCloudEvent2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapper(ctx context.Context, sel ast.SelectionSet, v *CloudEventWrapper) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	return ec._CloudEvent(ctx, sel, v)
 }
 
 func (ec *executionContext) unmarshalOCloudEventFilter2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐCloudEventFilter(ctx context.Context, v any) (*model.CloudEventFilter, error) {

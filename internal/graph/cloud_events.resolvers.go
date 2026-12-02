@@ -77,6 +77,9 @@ func (r *queryResolver) LatestCloudEvent(ctx context.Context, subject string, fi
 		return nil, err
 	}
 	idx, err := r.EventService.GetLatestIndexAdvanced(ctx, opts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
