@@ -2,9 +2,11 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/DIMO-Network/dauth/pkg/tokenclaims"
+	"github.com/DIMO-Network/dq/internal/era"
 	"github.com/auth0/go-jwt-middleware/v2/validator"
 	"github.com/rs/zerolog"
 	"google.golang.org/grpc"
@@ -26,7 +28,12 @@ import (
 // The proof-of-possession check the HTTP surface makes (DPoP) is not made
 // here: the port is in-cluster behind the NetworkPolicy, which stays the
 // compensating control.
-func NewGRPCFetchAuthInterceptor(issuer, jwksURI, audience string, require bool, log *zerolog.Logger) (grpc.UnaryServerInterceptor, error) {
+//
+// A non-nil checker refuses a token whose control era has moved
+// (Unauthenticated, token_stale) or whose vehicle's control state cannot be
+// read (Unavailable, control_unavailable), and hands the RPC the clipped claim
+// when an earlier read vouches for part of it, as NewEraMiddleware does.
+func NewGRPCFetchAuthInterceptor(issuer, jwksURI, audience string, require bool, checker *era.Checker, log *zerolog.Logger) (grpc.UnaryServerInterceptor, error) {
 	jwtValidator, err := newValidator(issuer, jwksURI, audience)
 	if err != nil {
 		return nil, err
@@ -57,6 +64,18 @@ func NewGRPCFetchAuthInterceptor(issuer, jwksURI, audience string, require bool,
 		}
 		if !grpcHasRawDataAccess(&dq.Token) {
 			return nil, status.Error(codes.PermissionDenied, "token lacks raw:read")
+		}
+		if checker != nil {
+			tok, err := checker.Check(ctx, &dq.Token)
+			switch {
+			case errors.Is(err, era.ErrStale):
+				return nil, status.Error(codes.Unauthenticated, era.ErrStale.Error())
+			case err != nil:
+				return nil, status.Error(codes.Unavailable, era.ErrUnavailable.Error())
+			}
+			if tok != &dq.Token {
+				dq = &DQClaim{Token: *tok}
+			}
 		}
 		return handler(context.WithValue(ctx, DQClaimContextKey{}, dq), req)
 	}, nil

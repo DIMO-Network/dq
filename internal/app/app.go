@@ -10,9 +10,11 @@ import (
 	"github.com/99designs/gqlgen/graphql/handler"
 	"github.com/99designs/gqlgen/graphql/handler/extension"
 	"github.com/99designs/gqlgen/graphql/handler/transport"
+	"github.com/DIMO-Network/did-directory/pkg/client"
 	"github.com/DIMO-Network/did-directory/pkg/dpop"
 	"github.com/DIMO-Network/dq/internal/auth"
 	"github.com/DIMO-Network/dq/internal/config"
+	"github.com/DIMO-Network/dq/internal/era"
 	"github.com/DIMO-Network/dq/internal/fetch/rpc"
 	"github.com/DIMO-Network/dq/internal/graph"
 	"github.com/DIMO-Network/dq/internal/limits"
@@ -51,6 +53,10 @@ type App struct {
 	// it with the HTTP chain so both transports draw from ONE admission budget
 	// in front of the one DuckDB pool (H11).
 	globalLimiter *limits.GlobalLimiter
+	// eraChecker refuses tokens whose control era has moved; the gRPC server
+	// shares it, and its cache, with the HTTP chain. Nil when DIRECTORY_URL
+	// is unset.
+	eraChecker *era.Checker
 }
 
 // New creates a new application.
@@ -121,6 +127,14 @@ func New(settings config.Settings) (*App, error) {
 	// Every access token is bound to the caller's DPoP key; the proof is
 	// checked once the token has been validated and before anything reads it.
 	dpopMiddleware := auth.NewDPoPMiddleware(settings.PublicBaseURL, dpop.NewVerifier())
+	// Each grant carries the vehicle's control era; once a sale or a
+	// revoke-since moves it, the token is refused (token_stale).
+	var eraChecker *era.Checker
+	if settings.DirectoryURL != "" {
+		eraChecker = era.NewChecker(client.New(settings.DirectoryURL), settings.RequireGrantEra, &logger)
+	} else {
+		logger.Warn().Msg("DIRECTORY_URL unset: grant eras are not checked")
+	}
 
 	limiter, err := limits.New(settings.MaxRequestDuration)
 	if err != nil {
@@ -149,7 +163,8 @@ func New(settings config.Settings) (*App, error) {
 							dpopMiddleware(
 								concLimiter.Middleware(subjectKey)(
 									authLoggerMiddleware(
-										auth.AddClaimHandler(inner),
+										// After the JWT and DPoP checks, so only bound tokens reach it.
+										auth.AddClaimHandler(auth.NewEraMiddleware(eraChecker)(inner)),
 									),
 								),
 							),
@@ -191,6 +206,7 @@ func New(settings config.Settings) (*App, error) {
 		readyCheck:    readyCheck,
 		eventService:  eventService,
 		globalLimiter: globalLimiter,
+		eraChecker:    eraChecker,
 		cleanup:       cleanup,
 	}, nil
 }
@@ -233,7 +249,7 @@ func CreateGRPCServer(logger *zerolog.Logger, application *App, settings config.
 	// rejections are still logged and a panic in validation is contained.
 	if settings.TokenExchangeIssuer != "" {
 		authInterceptor, err := auth.NewGRPCFetchAuthInterceptor(
-			settings.TokenExchangeIssuer, settings.TokenExchangeJWTKeySetURL, settings.Audience(), settings.FetchGRPCRequireJWT, logger)
+			settings.TokenExchangeIssuer, settings.TokenExchangeJWTKeySetURL, settings.Audience(), settings.FetchGRPCRequireJWT, application.eraChecker, logger)
 		if err != nil {
 			return nil, fmt.Errorf("creating fetch gRPC auth interceptor: %w", err)
 		}
