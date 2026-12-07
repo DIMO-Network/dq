@@ -412,6 +412,55 @@ func TestUnavailableNothingLeft(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnavailable)
 }
 
+// TestStaleThenOutageStaysStale: once a read has shown the sale, an outage
+// does not revive the seller's token from the confirmation before it.
+func TestStaleThenOutageStaysStale(t *testing.T) {
+	now := t0
+	c := newChecker(answers(
+		ok(stateWith()),
+		ok(stateWith(t0.Add(30*time.Second))),
+		fail(errors.New("connection refused")),
+	), false, &now)
+	tok := tokenFor(era(0), tokenclaims.Window{Start: at(t0.Add(-time.Hour))})
+	_, err := c.Check(context.Background(), tok)
+	require.NoError(t, err)
+
+	now = t0.Add(time.Minute)
+	_, err = c.Check(context.Background(), tok)
+	require.ErrorIs(t, err, ErrStale)
+
+	now = t0.Add(2 * time.Minute)
+	got, err := c.Check(context.Background(), tok)
+
+	require.ErrorIs(t, err, ErrStale)
+	assert.Nil(t, got)
+}
+
+// TestDeactivatedThenOutageRefused: once a read has shown the car deactivated,
+// an outage does not serve its old grants from the confirmation before it.
+func TestDeactivatedThenOutageRefused(t *testing.T) {
+	now := t0
+	ended := t0.Add(30 * time.Second)
+	c := newChecker(answers(
+		ok(stateWith()),
+		ok(&control.State{DID: car, Deactivated: true, Eras: []control.Era{{Number: 0, End: &ended}}}),
+		fail(errors.New("connection refused")),
+	), false, &now)
+	tok := tokenFor(era(0), tokenclaims.Window{Start: at(t0.Add(-time.Hour))})
+	_, err := c.Check(context.Background(), tok)
+	require.NoError(t, err)
+
+	now = t0.Add(time.Minute)
+	_, err = c.Check(context.Background(), tok)
+	require.ErrorIs(t, err, ErrStale)
+
+	now = t0.Add(2 * time.Minute)
+	got, err := c.Check(context.Background(), tok)
+
+	require.ErrorIs(t, err, ErrStale)
+	assert.Nil(t, got)
+}
+
 func TestConcurrentChecksReadOnce(t *testing.T) {
 	now := t0
 	r := &fakeReader{

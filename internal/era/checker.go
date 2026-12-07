@@ -83,11 +83,12 @@ type reading struct {
 	cached    bool
 }
 
-// confirmation records that a read fetched at at found era in force for the
-// grants that named it.
+// confirmation records what the latest successful read, fetched at at, found
+// in force: era, or no era at all when none is set (a deactivated DID).
 type confirmation struct {
-	era uint64
-	at  time.Time
+	era  uint64
+	none bool
+	at   time.Time
 }
 
 // NewChecker returns a checker reading control state from r. With requireEra
@@ -188,38 +189,48 @@ func subjectEra(tok *tokenclaims.Token, subject string) (uint64, bool, error) {
 
 // verify compares subject's grant era with the era in force at now. It returns
 // nil when they match, and the time to clip the subject's grants at when the
-// state cannot be read but an earlier read confirmed this era.
+// state cannot be read but the last read found this era in force.
 func (c *Checker) verify(ctx context.Context, subject string, grantEra uint64, now time.Time) (*time.Time, error) {
 	r, err := c.read(ctx, subject, now, false)
-	if err == nil && (r.cached || r.fetchedAt.Before(now)) {
-		if e := r.state.EraAt(now); e != nil && grantEra > e.Number {
-			// The host saw a newer era than this state holds, as for the
-			// buyer's first token after a sale: the state came from the
-			// cache, or from a read this check joined that began before it
-			// and may predate the transfer. Read once more, past the cache,
-			// before refusing it. A read this check began itself is not
-			// repeated.
-			r, err = c.read(ctx, subject, now, true)
-		}
-	}
 	if err != nil {
 		return c.unreadable(ctx, subject, grantEra, now, err)
 	}
-	e := r.state.EraAt(now)
+	e := c.observe(subject, r, now)
+	if e != nil && grantEra > e.Number && (r.cached || r.fetchedAt.Before(now)) {
+		// The host saw a newer era than this state holds, as for the
+		// buyer's first token after a sale: the state came from the cache,
+		// or from a read this check joined that began before it and may
+		// predate the transfer. Read once more, past the cache, before
+		// refusing it. A read this check began itself is not repeated.
+		if r, err = c.read(ctx, subject, now, true); err != nil {
+			return c.unreadable(ctx, subject, grantEra, now, err)
+		}
+		e = c.observe(subject, r, now)
+	}
 	switch {
 	case e == nil:
 		return nil, fmt.Errorf("%w: %s has no control era in force", ErrStale, subject)
 	case grantEra != e.Number:
 		return nil, fmt.Errorf("%w: %s: grant era %d, era in force %d", ErrStale, subject, grantEra, e.Number)
 	}
-	c.confirm(subject, grantEra, r.fetchedAt, now)
 	return nil, nil
 }
 
+// observe returns the era r finds in force at now, and records it whatever
+// the grant says: an outage must never vouch for an era the latest read had
+// already ended.
+func (c *Checker) observe(subject string, r reading, now time.Time) *control.Era {
+	e := r.state.EraAt(now)
+	c.confirm(subject, e, r.fetchedAt, now)
+	return e
+}
+
 // unreadable decides a subject whose control state could not be read: an
-// unknown or deactivated DID is stale; otherwise its grants are clipped at
-// the last read that confirmed their era, or refused when there is none
-// (decision 44).
+// unknown or deactivated DID is stale. Otherwise the last successful read
+// decides (decision 44): a grant behind the era it found in force, or for a
+// DID it found with none, is stale; a grant for that era is clipped at the
+// read; anything else, or no read within ConfirmedTTL, is refused with
+// control_unavailable.
 func (c *Checker) unreadable(ctx context.Context, subject string, grantEra uint64, now time.Time, err error) (*time.Time, error) {
 	if errors.Is(err, client.ErrNotFound) || errors.Is(err, client.ErrGone) {
 		return nil, fmt.Errorf("%w: %w", ErrStale, err)
@@ -232,11 +243,19 @@ func (c *Checker) unreadable(ctx context.Context, subject string, grantEra uint6
 	c.mu.Lock()
 	cf, ok := c.confirmed[subject]
 	c.mu.Unlock()
-	if !ok || cf.era != grantEra || now.Sub(cf.at) >= ConfirmedTTL {
-		c.log.Warn().Err(err).Str("subject", subject).Msg("control state unreadable and no confirmed era: refusing with control_unavailable")
+	log := c.log.Warn().Err(err).Str("subject", subject)
+	switch {
+	case !ok || now.Sub(cf.at) >= ConfirmedTTL || (!cf.none && grantEra > cf.era):
+		log.Msg("control state unreadable and the last read vouches for no such era: refusing with control_unavailable")
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	case cf.none:
+		log.Time("readAt", cf.at).Msg("control state unreadable; the last read found no era in force: refusing as stale")
+		return nil, fmt.Errorf("%w: %s had no control era in force at the last read: %w", ErrStale, subject, err)
+	case grantEra < cf.era:
+		log.Time("readAt", cf.at).Msg("control state unreadable; the last read found a later era: refusing as stale")
+		return nil, fmt.Errorf("%w: %s: grant era %d, era in force at the last read %d: %w", ErrStale, subject, grantEra, cf.era, err)
 	}
-	c.log.Warn().Err(err).Str("subject", subject).Time("clipAt", cf.at).Msg("control state unreadable: clipping grants at the last confirmed read")
+	log.Time("clipAt", cf.at).Msg("control state unreadable: clipping grants at the last confirmed read")
 	return &cf.at, nil
 }
 
@@ -320,14 +339,20 @@ func readResult(err error) string {
 }
 
 // confirm records that a read fetched at at found era in force for subject,
-// keeping whichever confirmation is later.
-func (c *Checker) confirm(subject string, era uint64, at, now time.Time) {
+// or no era when it is nil, keeping whichever read is later. A deactivated
+// DID is recorded rather than forgotten, so that a check still holding an
+// older read cannot restore the era it ended.
+func (c *Checker) confirm(subject string, era *control.Era, at, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cur, ok := c.confirmed[subject]; ok && cur.at.After(at) {
 		return
 	}
-	c.confirmed[subject] = confirmation{era: era, at: at}
+	cf := confirmation{none: era == nil, at: at}
+	if era != nil {
+		cf.era = era.Number
+	}
+	c.confirmed[subject] = cf
 	sweep(c.confirmed, &c.nextConfirmedSweep, func(cf confirmation) bool { return now.Sub(cf.at) >= ConfirmedTTL })
 }
 
