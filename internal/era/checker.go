@@ -191,11 +191,14 @@ func subjectEra(tok *tokenclaims.Token, subject string) (uint64, bool, error) {
 // state cannot be read but an earlier read confirmed this era.
 func (c *Checker) verify(ctx context.Context, subject string, grantEra uint64, now time.Time) (*time.Time, error) {
 	r, err := c.read(ctx, subject, now, false)
-	if err == nil && r.cached {
+	if err == nil && (r.cached || r.fetchedAt.Before(now)) {
 		if e := r.state.EraAt(now); e != nil && grantEra > e.Number {
-			// The host saw a newer era than the cache holds, as for the
-			// buyer's first token after a sale: read once past the cache
-			// before refusing it.
+			// The host saw a newer era than this state holds, as for the
+			// buyer's first token after a sale: the state came from the
+			// cache, or from a read this check joined that began before it
+			// and may predate the transfer. Read once more, past the cache,
+			// before refusing it. A read this check began itself is not
+			// repeated.
 			r, err = c.read(ctx, subject, now, true)
 		}
 	}
@@ -214,10 +217,11 @@ func (c *Checker) verify(ctx context.Context, subject string, grantEra uint64, n
 }
 
 // unreadable decides a subject whose control state could not be read: an
-// unknown DID is stale; otherwise its grants are clipped at the last read
-// that confirmed their era, or refused when there is none (decision 44).
+// unknown or deactivated DID is stale; otherwise its grants are clipped at
+// the last read that confirmed their era, or refused when there is none
+// (decision 44).
 func (c *Checker) unreadable(ctx context.Context, subject string, grantEra uint64, now time.Time, err error) (*time.Time, error) {
-	if errors.Is(err, client.ErrNotFound) {
+	if errors.Is(err, client.ErrNotFound) || errors.Is(err, client.ErrGone) {
 		return nil, fmt.Errorf("%w: %w", ErrStale, err)
 	}
 	if ctx.Err() != nil {
@@ -308,6 +312,8 @@ func readResult(err error) string {
 		return "ok"
 	case errors.Is(err, client.ErrNotFound):
 		return "not_found"
+	case errors.Is(err, client.ErrGone):
+		return "gone"
 	default:
 		return "error"
 	}

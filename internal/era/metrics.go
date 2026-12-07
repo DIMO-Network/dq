@@ -29,9 +29,11 @@ var tokenEraMissingTotal = promauto.NewCounter(prometheus.CounterOpts{
 })
 
 // controlReadSeconds is the latency of control-state reads from the directory
-// (cache hits are not reads), by result: ok, not_found or error.
+// (cache hits are not reads), by result: ok, not_found (404, unknown DID),
+// gone (410, deactivated DID; /control answers a tombstone with 200 today, so
+// this should stay empty) or error.
 var controlReadSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
 	Name:    "dq_control_read_seconds",
-	Help:    "Wall-clock of each control-state read from the directory, by result (ok, not_found, error).",
+	Help:    "Wall-clock of each control-state read from the directory, by result (ok, not_found, gone, error).",
 	Buckets: prometheus.ExponentialBuckets(0.001, 2, 14),
 }, []string{"result"})

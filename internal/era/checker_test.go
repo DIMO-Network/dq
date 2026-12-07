@@ -197,6 +197,61 @@ func TestAheadStillAheadIsStale(t *testing.T) {
 	assert.Equal(t, 2, r.callCount(), "one read bypassing the cache, no more")
 }
 
+// syncClock is a settable clock the checker's read goroutines may read while
+// the test moves it.
+type syncClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *syncClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *syncClock) set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
+// TestAheadOfJoinedReadRereadsOnce pins the race in which the buyer's first
+// check joins a read that started before the transfer was visible: the state
+// it gets is not from the cache, but it is older than the check, so the check
+// still reads once more before refusing.
+func TestAheadOfJoinedReadRereadsOnce(t *testing.T) {
+	clock := &syncClock{t: t0}
+	r := &fakeReader{
+		answers: []answer{ok(stateWith()), ok(stateWith(t0.Add(-time.Second)))},
+		block:   make(chan struct{}),
+		entered: make(chan struct{}, 1),
+	}
+	log := zerolog.Nop()
+	c := NewChecker(r, false, &log)
+	c.SetClock(clock.now)
+
+	sellerErr := make(chan error, 1)
+	go func() {
+		_, err := c.Check(context.Background(), tokenFor(era(0)))
+		sellerErr <- err
+	}()
+	<-r.entered
+	clock.set(t0.Add(time.Second))
+	buyerErr := make(chan error, 1)
+	go func() {
+		_, err := c.Check(context.Background(), tokenFor(era(1)))
+		buyerErr <- err
+	}()
+	// Let the buyer's check join the seller's read before it answers.
+	time.Sleep(20 * time.Millisecond)
+	close(r.block)
+
+	require.NoError(t, <-sellerErr)
+	require.NoError(t, <-buyerErr)
+	assert.Equal(t, 2, r.callCount())
+}
+
 func TestCacheLastsFiveSeconds(t *testing.T) {
 	now := t0
 	r := answers(ok(stateWith()))
@@ -273,6 +328,23 @@ func TestNotFoundIsStale(t *testing.T) {
 	_, err := c.Check(context.Background(), tokenFor(era(0)))
 
 	require.ErrorIs(t, err, ErrStale)
+}
+
+// TestGoneIsStale: a deactivated DID is refused, not clipped at the last
+// confirmed read, even with a confirmation on file.
+func TestGoneIsStale(t *testing.T) {
+	now := t0
+	c := newChecker(answers(ok(stateWith()), fail(fmt.Errorf("%w: x", client.ErrGone))), false, &now)
+	tok := tokenFor(era(0), tokenclaims.Window{Start: at(t0.Add(-time.Hour))})
+	_, err := c.Check(context.Background(), tok)
+	require.NoError(t, err)
+	before := testutil.ToFloat64(controlUnavailableTotal)
+
+	now = t0.Add(time.Minute)
+	_, err = c.Check(context.Background(), tok)
+
+	require.ErrorIs(t, err, ErrStale)
+	assert.Equal(t, before, testutil.ToFloat64(controlUnavailableTotal))
 }
 
 func TestUnavailableClipsAtLastConfirmedRead(t *testing.T) {
