@@ -101,6 +101,14 @@ LATEST_KV_NEGATIVE: off
 # (invalid tokens are always rejected); pair with a NetworkPolicy until true.
 FETCH_GRPC_REQUIRE_JWT: false
 
+# did-directory to read vehicles' control state from (GET /:did/control, cached
+# 5s). A token whose grant era the vehicle has left (a sale, a revoke-since, a
+# tombstone) is refused with 401 token_stale. Empty disables the check.
+DIRECTORY_URL: ""
+# Refuse grants that carry no era (token_stale). Turn on only once every live
+# token was minted by a dauth that stamps eras (dq_token_era_missing_total at 0).
+REQUIRE_GRANT_ERA: false
+
 TOKEN_EXCHANGE_JWK_KEY_SET_URL: http://127.0.0.1:3050/keys
 TOKEN_EXCHANGE_ISSUER_URL: xpp
 # Audience an access token must carry; dauth mints "dq" by default.

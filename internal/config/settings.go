@@ -48,6 +48,16 @@ type Settings struct {
 	// callers until they send a token); set true once callers are updated. Pair
 	// with the NetworkPolicy — the fetch RPCs return any subject's raw data.
 	FetchGRPCRequireJWT bool `yaml:"FETCH_GRPC_REQUIRE_JWT"`
+	// DirectoryURL is the did-directory dq reads vehicles' control state from
+	// (GET /:did/control), to refuse a token whose grant era the vehicle has
+	// left: 401 token_stale after a sale, a revoke-since or a tombstone. Each
+	// vehicle's state is cached for 5 seconds. Empty disables the check.
+	DirectoryURL string `yaml:"DIRECTORY_URL"`
+	// RequireGrantEra refuses (token_stale) a grant that carries no era.
+	// Default false while tokens minted before dauth stamped eras are still
+	// live; turn it on 2 hours after the last dauth replica that stamps eras
+	// ships, once dq_token_era_missing_total stays at zero.
+	RequireGrantEra bool `yaml:"REQUIRE_GRANT_ERA"`
 	// BlobBucket is the S3 bucket holding externalized cloudevent payloads (large
 	// blobs din writes); dq presigns/downloads from it. Same bucket as din's
 	// BLOB_BUCKET (the lake parquet lives separately at DUCKLAKE_DATA_PATH).
