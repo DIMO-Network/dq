@@ -43,8 +43,11 @@ env:
   # materializer release attaches ENCRYPTED; the read-only query fleet doesn't.
   LAKE_ENCRYPTION_ENABLED: 'false'
   # Prod auth + identity-api + registry (chain 137), mirroring din's prod values.
-  TOKEN_EXCHANGE_JWK_KEY_SET_URL: https://auth.dimo.zone/keys
-  TOKEN_EXCHANGE_ISSUER_URL: https://auth.dimo.zone
+  # dauth's exchange issuer and keys (dauth values-prod: EXCHANGE_ISSUER).
+  # Inert until prod dauth has /exchange on and did-directory has a prod image:
+  # no tokens verify before then, and the directory read only runs on a token.
+  TOKEN_EXCHANGE_JWK_KEY_SET_URL: https://dauth.dimo.zone/exchange/keys
+  TOKEN_EXCHANGE_ISSUER_URL: https://dauth.dimo.zone/exchange
   IDENTITY_API_URL: https://identity-api.dimo.zone/query
   DIMO_REGISTRY_CHAIN_ID: 137
   VEHICLE_NFT_ADDRESS: '0xbA5738a18d83D41847dfFbDC6101d37C69c9B0cF'
@@ -53,9 +56,10 @@ env:
   # Lock down the unauthenticated gRPC fetch port in prod (it returns any
   # subject's raw data). Require a JWT; optionally also enable the NetworkPolicy.
   FETCH_GRPC_REQUIRE_JWT: 'true'
-  # The grant era check stays off in prod for now. Blank, not absent: an absent
-  # key would inherit values.yaml's dev directory.
-  DIRECTORY_URL: ''
+  # Control state for the era check, read in-cluster like dauth prod does.
+  DIRECTORY_URL: http://did-directory-prod:8080
+  # Stays off until the car-delete rules ship.
+  REQUIRE_GRANT_ERA: 'false'
 ingress:
   enabled: true
   className: nginx

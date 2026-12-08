@@ -66,12 +66,15 @@ env:
   # equal din's BLOB_ENCRYPTION_KEY or blob reads fail.
   LAKE_ENCRYPTION_ENABLED: 'false'
   # JWT auth (token-exchange) + identity-api for the cross-subject link check.
-  TOKEN_EXCHANGE_JWK_KEY_SET_URL: https://auth.dev.dimo.zone/keys
-  TOKEN_EXCHANGE_ISSUER_URL: https://auth.dev.dimo.zone
+  # dq accepts only dauth's /exchange tokens: the issuer is dauth's
+  # EXCHANGE_ISSUER and the keys are served beside it.
+  TOKEN_EXCHANGE_JWK_KEY_SET_URL: https://dauth.dev.dimo.zone/exchange/keys
+  TOKEN_EXCHANGE_ISSUER_URL: https://dauth.dev.dimo.zone/exchange
   IDENTITY_API_URL: https://identity-api.dev.dimo.zone/query
-  # The fetch gRPC port has no per-request authz. Leave false in dev (or set the
-  # NetworkPolicy); values-prod requires a JWT.
-  FETCH_GRPC_REQUIRE_JWT: 'false'
+  # The fetch gRPC port has no per-request authz of its own: every RPC fails
+  # closed without a token claim (internal/fetch/rpc/authz.go), so this only
+  # moves the refusal to the interceptor. Same as values-prod.
+  FETCH_GRPC_REQUIRE_JWT: 'true'
   # Control state for the grant era check (401 token_stale once a car is
   # sold). REQUIRE_GRANT_ERA stays false until every live token carries an era.
   DIRECTORY_URL: https://did.dev.dimo.zone
