@@ -103,6 +103,7 @@ func (i *testIssuer) mint(t *testing.T, tok *tokenclaims.Token) string {
 		Subject:   "did:dimo:developer",
 		Audience:  jwt.ClaimStrings{"dq"},
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		IssuedAt:  tok.IssuedAt,
 	}
 	signed := jwt.NewWithClaims(jwt.SigningMethodRS256, &claims)
 	signed.Header["kid"] = "test"
@@ -160,6 +161,23 @@ func TestGRPCInterceptorStoresClippedClaim(t *testing.T) {
 	require.NotNil(t, claim)
 	require.Len(t, claim.Grants, 1)
 	assert.Equal(t, clippedWindows, claim.Grants[0].Windows)
+}
+
+func TestGRPCInterceptorClosedEra(t *testing.T) {
+	end := eraT0.Add(-time.Minute)
+	now := eraT0
+	iss := newTestIssuer(t)
+	icpt := iss.interceptor(t, newEraChecker(readerOf(softDeletedAt(end)), &now))
+
+	claim, err := call(icpt, iss.mint(t, eraless(eraT0.Add(-30*time.Second), tokenclaims.AbilityRawRead)))
+
+	require.NoError(t, err)
+	require.NotNil(t, claim)
+	require.Len(t, claim.Grants, 1)
+	assert.Equal(t, tokenclaims.Windows{{Start: ptr(eraT0.Add(-time.Hour)), End: ptr(end)}}, claim.Grants[0].Windows)
+
+	_, err = call(icpt, iss.mint(t, eraless(end.Add(-time.Minute), tokenclaims.AbilityRawRead)))
+	require.NoError(t, err, "minted before the end: the legacy path, REQUIRE_GRANT_ERA off")
 }
 
 func TestGRPCInterceptorNilChecker(t *testing.T) {

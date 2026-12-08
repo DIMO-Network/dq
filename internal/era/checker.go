@@ -1,12 +1,28 @@
 // Package era refuses access tokens whose grants were evaluated in a control
 // era the vehicle has since left: after a sale, a revoke-since or a tombstone
-// (did-directory spec 2026-12-02, decisions 44 and 46).
+// (did-directory spec 2026-12-02, decisions 44 and 46), and applies a car's
+// deletion, soft or hard, to the grants that carry no era.
 //
 // Each grant carries the era the org host evaluated it in. The checker reads
-// the vehicle's control state from the directory, cached for CacheTTL, and
-// compares the grant's era with the era in force now. It uses EraAt, never
-// State.Current: a transfer's effectiveAt may lie up to 5 minutes ahead of the
-// registry clock, and until then the seller still holds the car.
+// the vehicle's control state from the directory, cached for CacheTTL, for
+// every subject in the token, and decides its grants by these rules, in order:
+//
+//  1. The car is hard-deleted: a grant in the final era is stale, whatever
+//     REQUIRE_GRANT_ERA says. Grants without an era keep only their windows
+//     before hardDeletedFrom, the final era's start, and lose their live
+//     abilities; with no hardDeletedFrom (hard from genesis) they are stale.
+//  2. The grant carries an era: it must be the era in force now. The checker
+//     uses EraAt, never State.Current: a transfer's effectiveAt may lie up to
+//     5 minutes ahead of the registry clock, and until then the seller still
+//     holds the car.
+//  3. Soft-deleted: no era on the grant, the DID deactivated, no era in force,
+//     and the token issued at or after the final era's end. The host leaves the
+//     era out only then, so the grants keep their windows up to that end and
+//     lose their live abilities.
+//  4. Otherwise a grant without an era is stale under REQUIRE_GRANT_ERA, and
+//     served unchecked without it.
+//
+// A subject a deletion leaves with nothing is stale.
 package era
 
 import (
@@ -19,6 +35,7 @@ import (
 	"github.com/DIMO-Network/dauth/pkg/tokenclaims"
 	"github.com/DIMO-Network/did-directory/pkg/client"
 	"github.com/DIMO-Network/did-directory/pkg/control"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 	"golang.org/x/sync/singleflight"
 )
@@ -84,16 +101,32 @@ type reading struct {
 }
 
 // confirmation records what the latest successful read, fetched at at, found
-// in force: era, or no era at all when none is set (a deactivated DID).
+// in force: era, or no era at all when none is set (a deactivated DID). When
+// the DID was deactivated, closed is the state the read found: a tombstone is
+// final, so that state holds for good, and while the directory cannot be read
+// the delete rules are applied to it as to a fresh read.
 type confirmation struct {
-	era  uint64
-	none bool
-	at   time.Time
+	era    uint64
+	none   bool
+	at     time.Time
+	closed *control.State
+}
+
+// verdict is what the checker decided for one subject's grants.
+type verdict struct {
+	// clipAt, when set, keeps only the subject's windows before it and drops
+	// its live grants.
+	clipAt *time.Time
+	// deleted marks clipAt as a deleted car's cut rather than an outage's last
+	// confirmed read: a subject it leaves with nothing is stale.
+	deleted bool
+	// served is the counter that takes one once the token is served, or nil.
+	served prometheus.Counter
 }
 
 // NewChecker returns a checker reading control state from r. With requireEra
-// set, a grant without an era is refused as stale; otherwise its subject is
-// served unchecked and counted.
+// set, a grant without an era is refused as stale unless its car was deleted
+// (rules 1 and 3); otherwise its subject is served unchecked and counted.
 func NewChecker(r ControlReader, requireEra bool, log *zerolog.Logger) *Checker {
 	if log == nil {
 		nop := zerolog.Nop()
@@ -113,10 +146,10 @@ func NewChecker(r ControlReader, requireEra bool, log *zerolog.Logger) *Checker 
 // checker is shared.
 func (c *Checker) SetClock(now func() time.Time) { c.now = now }
 
-// Check verifies every subject's grant era. It returns tok itself when the
-// eras are current, a copy with clipped grants when control state could not be
-// read but an earlier read confirmed the era, or an error wrapping ErrStale or
-// ErrUnavailable. It never modifies tok.
+// Check verifies every subject's grants. It returns tok itself when the eras
+// are current, a copy with clipped grants when a car was deleted or control
+// state could not be read but an earlier read confirmed the era, or an error
+// wrapping ErrStale or ErrUnavailable. It never modifies tok.
 func (c *Checker) Check(ctx context.Context, tok *tokenclaims.Token) (*tokenclaims.Token, error) {
 	out, err := c.check(ctx, tok)
 	if errors.Is(err, ErrStale) {
@@ -128,36 +161,47 @@ func (c *Checker) Check(ctx context.Context, tok *tokenclaims.Token) (*tokenclai
 
 func (c *Checker) check(ctx context.Context, tok *tokenclaims.Token) (*tokenclaims.Token, error) {
 	now := c.now()
+	subjects := tok.Subjects()
+	verdicts := make([]verdict, len(subjects))
 	var clips map[string]time.Time
-	for _, subject := range tok.Subjects() {
+	for i, subject := range subjects {
 		grantEra, ok, err := subjectEra(tok, subject)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			if c.requireEra {
-				return nil, fmt.Errorf("%w: %s: grants carry no era", ErrStale, subject)
-			}
-			tokenEraMissingTotal.Inc()
-			continue
+		var v verdict
+		if ok {
+			v, err = c.verify(ctx, subject, grantEra, now)
+		} else {
+			v, err = c.verifyEraless(ctx, tok, subject, now)
 		}
-		clipAt, err := c.verify(ctx, subject, grantEra, now)
 		if err != nil {
 			return nil, err
 		}
-		if clipAt != nil {
+		verdicts[i] = v
+		if v.clipAt != nil {
 			if clips == nil {
 				clips = map[string]time.Time{}
 			}
-			clips[subject] = *clipAt
+			clips[subject] = *v.clipAt
 		}
 	}
-	if clips == nil {
-		return tok, nil
+	out := tok
+	if clips != nil {
+		out = clipped(tok, clips)
+		for i, subject := range subjects {
+			if verdicts[i].deleted && !out.Covers(subject) {
+				return nil, fmt.Errorf("%w: %s was deleted, and nothing the token grants on it lies before the cut", ErrStale, subject)
+			}
+		}
+		if len(out.Grants) == 0 {
+			return nil, fmt.Errorf("%w: nothing granted before the last confirmed read", ErrUnavailable)
+		}
 	}
-	out := clipped(tok, clips)
-	if len(out.Grants) == 0 {
-		return nil, fmt.Errorf("%w: nothing granted before the last confirmed read", ErrUnavailable)
+	for _, v := range verdicts {
+		if v.served != nil {
+			v.served.Inc()
+		}
 	}
 	return out, nil
 }
@@ -187,10 +231,11 @@ func subjectEra(tok *tokenclaims.Token, subject string) (uint64, bool, error) {
 	return *first, true, nil
 }
 
-// verify compares subject's grant era with the era in force at now. It returns
-// nil when they match, and the time to clip the subject's grants at when the
-// state cannot be read but the last read found this era in force.
-func (c *Checker) verify(ctx context.Context, subject string, grantEra uint64, now time.Time) (*time.Time, error) {
+// verify decides grants that carry an era: rule 1, then rule 2, which compares
+// the grant era with the era in force at now. It returns an empty verdict when
+// they match, and the time to clip the subject's grants at when the state
+// cannot be read but the last read found this era in force.
+func (c *Checker) verify(ctx context.Context, subject string, grantEra uint64, now time.Time) (verdict, error) {
 	r, err := c.read(ctx, subject, now, false)
 	if err != nil {
 		return c.unreadable(ctx, subject, grantEra, now, err)
@@ -207,13 +252,84 @@ func (c *Checker) verify(ctx context.Context, subject string, grantEra uint64, n
 		}
 		e = c.observe(subject, r, now)
 	}
+	if err := refuseHardDeletedEra(subject, r.state, grantEra); err != nil {
+		return verdict{}, err
+	}
 	switch {
 	case e == nil:
-		return nil, fmt.Errorf("%w: %s has no control era in force", ErrStale, subject)
+		return verdict{}, fmt.Errorf("%w: %s has no control era in force", ErrStale, subject)
 	case grantEra != e.Number:
-		return nil, fmt.Errorf("%w: %s: grant era %d, era in force %d", ErrStale, subject, grantEra, e.Number)
+		return verdict{}, fmt.Errorf("%w: %s: grant era %d, era in force %d", ErrStale, subject, grantEra, e.Number)
 	}
-	return nil, nil
+	return verdict{}, nil
+}
+
+// refuseHardDeletedEra is rule 1 for a grant that carries an era: on a
+// hard-deleted car, the final era is refused for everybody, its controller
+// included, even before the tombstone's effectiveAt. A token minted after a
+// sale for the seller's retained history carries the buyer's era, the final
+// one, and is refused here too; once the host leaves the era out, the seller's
+// history is served by rule 1 for grants without one.
+func refuseHardDeletedEra(subject string, st *control.State, grantEra uint64) error {
+	if e := st.HardDeletedEra(); e != nil && e.Number == grantEra {
+		return fmt.Errorf("%w: %s was hard-deleted in era %d, the grant's", ErrStale, subject, grantEra)
+	}
+	return nil
+}
+
+// verifyEraless decides grants that carry no era: rules 1, 3 and 4 on the
+// subject's control state.
+func (c *Checker) verifyEraless(ctx context.Context, tok *tokenclaims.Token, subject string, now time.Time) (verdict, error) {
+	r, err := c.read(ctx, subject, now, false)
+	if err != nil {
+		return c.unreadableEraless(ctx, tok, subject, now, err)
+	}
+	c.observe(subject, r, now)
+	return c.eraless(tok, subject, r.state, now)
+}
+
+// eraless applies rules 1, 3 and 4 to subject's grants without an era, on st.
+func (c *Checker) eraless(tok *tokenclaims.Token, subject string, st *control.State, now time.Time) (verdict, error) {
+	if st.HardDeleted {
+		// Rule 1. An absent hardDeletedFrom is the genesis era, open at the
+		// front: the whole history is the deleted era's.
+		if st.HardDeletedFrom == nil {
+			return verdict{}, fmt.Errorf("%w: %s was hard-deleted from genesis", ErrStale, subject)
+		}
+		from := *st.HardDeletedFrom
+		return verdict{clipAt: &from, deleted: true, served: tokenClosedEraTotal.WithLabelValues(control.DeleteModeHard)}, nil
+	}
+	if end := closedEnd(st, now); end != nil && issuedSince(tok, *end) {
+		// Rule 3.
+		return verdict{clipAt: end, deleted: true, served: tokenClosedEraTotal.WithLabelValues(control.DeleteModeSoft)}, nil
+	}
+	// Rule 4.
+	if c.requireEra {
+		return verdict{}, fmt.Errorf("%w: %s: grants carry no era", ErrStale, subject)
+	}
+	return verdict{served: tokenEraMissingTotal}, nil
+}
+
+// closedEnd returns the end of st's final era when st is deactivated and no
+// era is in force at now, and nil otherwise.
+func closedEnd(st *control.State, now time.Time) *time.Time {
+	if !st.Deactivated || st.EraAt(now) != nil {
+		return nil
+	}
+	final := st.FinalEra()
+	if final == nil || final.End == nil {
+		return nil
+	}
+	end := *final.End
+	return &end
+}
+
+// issuedSince reports whether tok was issued at or after t. An iat is whole
+// seconds, so t is truncated to the second: a token minted after an era that
+// ended part-way through a second must not read as minted before it. A token
+// without an iat was not.
+func issuedSince(tok *tokenclaims.Token, t time.Time) bool {
+	return tok.IssuedAt != nil && !tok.IssuedAt.Before(t.Truncate(time.Second))
 }
 
 // observe returns the era r finds in force at now, and records it whatever
@@ -221,42 +337,90 @@ func (c *Checker) verify(ctx context.Context, subject string, grantEra uint64, n
 // already ended.
 func (c *Checker) observe(subject string, r reading, now time.Time) *control.Era {
 	e := r.state.EraAt(now)
-	c.confirm(subject, e, r.fetchedAt, now)
+	c.confirm(subject, r.state, e, r.fetchedAt, now)
 	return e
 }
 
 // unreadable decides a subject whose control state could not be read: an
 // unknown or deactivated DID is stale. Otherwise the last successful read
-// decides (decision 44): a grant behind the era it found in force, or for a
-// DID it found with none, is stale; a grant for that era is clipped at the
-// read; anything else, or no read within ConfirmedTTL, is refused with
-// control_unavailable.
-func (c *Checker) unreadable(ctx context.Context, subject string, grantEra uint64, now time.Time, err error) (*time.Time, error) {
+// decides (decision 44): a grant in the final era of a car it found
+// hard-deleted, behind the era it found in force, or for a DID it found with
+// none, is stale; a grant for that era is clipped at the read; anything else,
+// or no read within ConfirmedTTL, is refused with control_unavailable.
+func (c *Checker) unreadable(ctx context.Context, subject string, grantEra uint64, now time.Time, err error) (verdict, error) {
 	if errors.Is(err, client.ErrNotFound) || errors.Is(err, client.ErrGone) {
-		return nil, fmt.Errorf("%w: %w", ErrStale, err)
+		return verdict{}, fmt.Errorf("%w: %w", ErrStale, err)
 	}
 	if ctx.Err() != nil {
 		// The caller has gone, so nothing is served and nothing is counted.
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return verdict{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	controlUnavailableTotal.Inc()
+	cf, ok := c.lastConfirmed(subject, now)
+	log := c.log.Warn().Err(err).Str("subject", subject)
+	if ok && cf.closed != nil {
+		if hard := refuseHardDeletedEra(subject, cf.closed, grantEra); hard != nil {
+			log.Time("readAt", cf.at).Msg("control state unreadable; the last read found the car hard-deleted in this era: refusing as stale")
+			return verdict{}, fmt.Errorf("%w: %w", hard, err)
+		}
+	}
+	switch {
+	case !ok || (!cf.none && grantEra > cf.era):
+		log.Msg("control state unreadable and the last read vouches for no such era: refusing with control_unavailable")
+		return verdict{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	case cf.none:
+		log.Time("readAt", cf.at).Msg("control state unreadable; the last read found no era in force: refusing as stale")
+		return verdict{}, fmt.Errorf("%w: %s had no control era in force at the last read: %w", ErrStale, subject, err)
+	case grantEra < cf.era:
+		log.Time("readAt", cf.at).Msg("control state unreadable; the last read found a later era: refusing as stale")
+		return verdict{}, fmt.Errorf("%w: %s: grant era %d, era in force at the last read %d: %w", ErrStale, subject, grantEra, cf.era, err)
+	}
+	log.Time("clipAt", cf.at).Msg("control state unreadable: clipping grants at the last confirmed read")
+	at := cf.at
+	return verdict{clipAt: &at}, nil
+}
+
+// unreadableEraless decides grants without an era whose control state could
+// not be read. A DID the directory does not hold was never deleted, so rule 4
+// decides it; a 410 is stale, as for a grant with an era. Otherwise the last
+// successful read within ConfirmedTTL decides: a deletion it found is final,
+// so rules 1 and 3 apply to the state it read; a live car takes rule 4. With no
+// such read, a deleted car's grants cannot be told apart, so the request is
+// refused with control_unavailable.
+func (c *Checker) unreadableEraless(ctx context.Context, tok *tokenclaims.Token, subject string, now time.Time, err error) (verdict, error) {
+	switch {
+	case errors.Is(err, client.ErrNotFound):
+		return c.eraless(tok, subject, &control.State{DID: subject}, now)
+	case errors.Is(err, client.ErrGone):
+		return verdict{}, fmt.Errorf("%w: %w", ErrStale, err)
+	case ctx.Err() != nil:
+		return verdict{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	controlUnavailableTotal.Inc()
+	cf, ok := c.lastConfirmed(subject, now)
+	log := c.log.Warn().Err(err).Str("subject", subject)
+	switch {
+	case !ok:
+		log.Msg("control state unreadable and no recent read for a grant without an era: refusing with control_unavailable")
+		return verdict{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	case cf.closed != nil:
+		log.Time("readAt", cf.at).Bool("hard", cf.closed.HardDeleted).Msg("control state unreadable; the last read found the car deleted: applying the delete rules to it")
+		return c.eraless(tok, subject, cf.closed, now)
+	}
+	log.Time("readAt", cf.at).Msg("control state unreadable; the last read found the car live")
+	return c.eraless(tok, subject, &control.State{DID: subject}, now)
+}
+
+// lastConfirmed returns subject's latest confirmation, when it is under
+// ConfirmedTTL old.
+func (c *Checker) lastConfirmed(subject string, now time.Time) (confirmation, bool) {
 	c.mu.Lock()
 	cf, ok := c.confirmed[subject]
 	c.mu.Unlock()
-	log := c.log.Warn().Err(err).Str("subject", subject)
-	switch {
-	case !ok || now.Sub(cf.at) >= ConfirmedTTL || (!cf.none && grantEra > cf.era):
-		log.Msg("control state unreadable and the last read vouches for no such era: refusing with control_unavailable")
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
-	case cf.none:
-		log.Time("readAt", cf.at).Msg("control state unreadable; the last read found no era in force: refusing as stale")
-		return nil, fmt.Errorf("%w: %s had no control era in force at the last read: %w", ErrStale, subject, err)
-	case grantEra < cf.era:
-		log.Time("readAt", cf.at).Msg("control state unreadable; the last read found a later era: refusing as stale")
-		return nil, fmt.Errorf("%w: %s: grant era %d, era in force at the last read %d: %w", ErrStale, subject, grantEra, cf.era, err)
+	if !ok || now.Sub(cf.at) >= ConfirmedTTL {
+		return confirmation{}, false
 	}
-	log.Time("clipAt", cf.at).Msg("control state unreadable: clipping grants at the last confirmed read")
-	return &cf.at, nil
+	return cf, true
 }
 
 // read returns subject's control state: from the cache while it is under
@@ -339,10 +503,11 @@ func readResult(err error) string {
 }
 
 // confirm records that a read fetched at at found era in force for subject,
-// or no era when it is nil, keeping whichever read is later. A deactivated
-// DID is recorded rather than forgotten, so that a check still holding an
-// older read cannot restore the era it ended.
-func (c *Checker) confirm(subject string, era *control.Era, at, now time.Time) {
+// or no era when it is nil, and st itself when st is deactivated, keeping
+// whichever read is later. A deactivated DID is recorded rather than
+// forgotten, so that a check still holding an older read cannot restore the
+// era it ended.
+func (c *Checker) confirm(subject string, st *control.State, era *control.Era, at, now time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cur, ok := c.confirmed[subject]; ok && cur.at.After(at) {
@@ -351,6 +516,9 @@ func (c *Checker) confirm(subject string, era *control.Era, at, now time.Time) {
 	cf := confirmation{none: era == nil, at: at}
 	if era != nil {
 		cf.era = era.Number
+	}
+	if st.Deactivated {
+		cf.closed = st
 	}
 	c.confirmed[subject] = cf
 	sweep(c.confirmed, &c.nextConfirmedSweep, func(cf confirmation) bool { return now.Sub(cf.at) >= ConfirmedTTL })
@@ -374,8 +542,8 @@ func sweep[V any](m map[string]V, next *int, expired func(V) bool) {
 
 // clipped returns a copy of tok in which each subject in clips keeps only the
 // windows before its clip time. A grant without windows is a live ability,
-// which no earlier read can vouch for, so it is dropped, as is a grant with no
-// window left.
+// which neither an earlier read nor a deleted car can vouch for, so it is
+// dropped, as is a grant with no window left.
 func clipped(tok *tokenclaims.Token, clips map[string]time.Time) *tokenclaims.Token {
 	out := *tok
 	out.Grants = make([]tokenclaims.Grant, 0, len(tok.Grants))

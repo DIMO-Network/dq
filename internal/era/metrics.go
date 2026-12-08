@@ -29,6 +29,16 @@ var tokenEraMissingTotal = promauto.NewCounter(prometheus.CounterOpts{
 	Help: "Subjects whose grants carry no control era, served unchecked because REQUIRE_GRANT_ERA is off.",
 })
 
+// tokenClosedEraTotal counts subjects whose grants carry no era and were
+// served clipped because the car was deleted, by mode: soft, history up to the
+// end of the era its tombstone closed, for a token minted at or after that
+// end; hard, history before the hard-deleted final era. REQUIRE_GRANT_ERA
+// serves these too, so they are not in dq_token_era_missing_total.
+var tokenClosedEraTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "dq_token_closed_era_total",
+	Help: "Subjects whose grants carry no control era, served clipped because the car was deleted: mode soft (history up to the closed era's end) or hard (history before the hard-deleted final era).",
+}, []string{"mode"})
+
 // controlReadSeconds is the latency of control-state reads from the directory
 // (cache hits are not reads), by result: ok, not_found (404, unknown DID),
 // gone (410, deactivated DID; /control answers a tombstone with 200 today, so

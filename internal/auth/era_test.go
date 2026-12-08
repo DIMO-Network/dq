@@ -14,6 +14,7 @@ import (
 	"github.com/DIMO-Network/did-directory/pkg/control"
 	"github.com/DIMO-Network/dq/internal/era"
 	"github.com/DIMO-Network/dq/internal/graph"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -180,6 +181,59 @@ func TestEraMiddlewarePassesClippedToken(t *testing.T) {
 	require.NotNil(t, inner.token)
 	require.Len(t, inner.token.Grants, 1)
 	assert.Equal(t, clippedWindows, inner.token.Grants[0].Windows)
+}
+
+// hardDeletedAt is a car sold at sale and hard-deleted by its buyer at end:
+// era 1, from the sale, is the deleted one.
+func hardDeletedAt(sale, end time.Time) readerAnswer {
+	return readerAnswer{state: &control.State{
+		DID: carA, Deactivated: true, HardDeleted: true, HardDeletedFrom: &sale,
+		Eras: []control.Era{{Number: 0, End: &sale}, {Number: 1, Start: &sale, End: &end}},
+	}}
+}
+
+// softDeletedAt is a car never sold and soft-deleted at end.
+func softDeletedAt(end time.Time) readerAnswer {
+	return readerAnswer{state: &control.State{DID: carA, Deactivated: true, Eras: []control.Era{{Number: 0, End: &end}}}}
+}
+
+// eraless is clippable without eras, issued at iat.
+func eraless(iat time.Time, abilities ...string) *tokenclaims.Token {
+	tok := clippable(abilities...)
+	for i := range tok.Grants {
+		tok.Grants[i].Era = nil
+	}
+	tok.IssuedAt = jwt.NewNumericDate(iat)
+	return tok
+}
+
+func TestEraMiddlewareHardDeleted(t *testing.T) {
+	sale := eraT0.Add(-30 * time.Minute)
+	now := eraT0
+	inner := &recorder{}
+	h := NewEraMiddleware(newEraChecker(readerOf(hardDeletedAt(sale, eraT0.Add(-time.Minute))), &now))(inner)
+
+	t.Run("the prior era's history is served, cut at the deleted era", func(t *testing.T) {
+		w := serve(h, withClaim(eraless(eraT0.Add(-30*time.Second), tokenclaims.AbilityTelemetryRead)))
+
+		require.Equal(t, http.StatusNoContent, w.Code)
+		want := tokenclaims.Windows{{Start: ptr(eraT0.Add(-time.Hour)), End: ptr(sale)}}
+		require.Len(t, inner.claim.Grants, 1)
+		assert.Equal(t, want, inner.claim.Grants[0].Windows)
+		require.Len(t, inner.token.Grants, 1)
+		assert.Equal(t, want, inner.token.Grants[0].Windows)
+	})
+	t.Run("the deleted era is token_stale", func(t *testing.T) {
+		tok := clippable(tokenclaims.AbilityTelemetryRead)
+		for i := range tok.Grants {
+			tok.Grants[i].Era = eraNum(1)
+		}
+
+		w := serve(h, withClaim(tok))
+
+		assert.Equal(t, http.StatusUnauthorized, w.Code)
+		assert.Equal(t, "token_stale", errorCode(t, w))
+	})
 }
 
 func TestEraMiddlewareNoClaim(t *testing.T) {
