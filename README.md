@@ -33,7 +33,18 @@ latestCloudEvent(subject: "did:dimo:…", filter: {type: "dimo.document.thing.de
 
 `latestCloudEvent` is null when nothing matches. The fetch gRPC port takes the same token as a bearer without the DPoP check and scopes each read to the subjects it names.
 
-Each grant also carries `era`, the vehicle's control era the org host evaluated it in. With `DIRECTORY_URL` set, dq reads the vehicle's control state from did-directory (cached 5 seconds) and refuses a token whose era the vehicle has left, after a sale, a `revoke-since` or a tombstone, with 401 and `WWW-Authenticate: DPoP error="invalid_token", error_description="token_stale"` (gRPC: `Unauthenticated`, `token_stale`). Exchange again for a current token. When the directory cannot be read, dq serves each grant's windows only up to its last read that confirmed the era, drops live abilities, and answers 503 `control_unavailable` with `Retry-After` when nothing is left (gRPC: `Unavailable`). `REQUIRE_GRANT_ERA` (default false) also refuses grants without an era. In the charts, `TOKEN_EXCHANGE_ISSUER_URL` is dauth's `<public URL>/exchange` and `TOKEN_EXCHANGE_JWK_KEY_SET_URL` is `<public URL>/exchange/keys`; prod reads the directory at `http://did-directory-prod:8080` and leaves `REQUIRE_GRANT_ERA` off.
+Each grant also carries `era`, the vehicle's control era the org host evaluated it in. With `DIRECTORY_URL` set, dq reads the vehicle's control state from did-directory (cached 5 seconds) and refuses a token whose era the vehicle has left, after a sale, a `revoke-since` or a tombstone, with 401 and `WWW-Authenticate: DPoP error="invalid_token", error_description="token_stale"` (gRPC: `Unauthenticated`, `token_stale`). Exchange again for a current token. When the directory cannot be read, dq serves each grant's windows only up to its last read that confirmed the era, drops live abilities, and answers 503 `control_unavailable` with `Retry-After` when nothing is left (gRPC: `Unavailable`). `REQUIRE_GRANT_ERA` (default false) also refuses grants without an era.
+
+A deleted car's tombstone ends its final era. dq reads the control state for grants without an era too, and applies the deletion, in this order:
+
+1. **Hard delete** (`hardDeleted`): a grant in the final era is `token_stale`, whatever `REQUIRE_GRANT_ERA` says. A grant without an era keeps only its windows before `hardDeletedFrom`, the final era's start, and loses its live abilities, so earlier owners' history is still served; with no `hardDeletedFrom` (hard from the genesis era) it is `token_stale`.
+2. **A grant with an era:** the era check above.
+3. **Soft delete:** a grant without an era, on a deactivated car with no era in force, in a token issued at or after the final era's end, keeps its windows up to that end and loses its live abilities.
+4. **Otherwise** a grant without an era is `token_stale` under `REQUIRE_GRANT_ERA`, and served unchecked without it.
+
+A car left with nothing after a cut is `token_stale`. A tombstone is final, so during a directory outage the last read that found the car deleted decides it the same way; a grant without an era and no read on file within 2 hours 10 minutes gets `control_unavailable`. Metrics: `dq_token_era_missing_total` counts grants without an era served unchecked; `dq_token_closed_era_total{mode="soft"|"hard"}` counts those served cut because the car was deleted, which `REQUIRE_GRANT_ERA` keeps serving.
+
+In the charts, `TOKEN_EXCHANGE_ISSUER_URL` is dauth's `<public URL>/exchange` and `TOKEN_EXCHANGE_JWK_KEY_SET_URL` is `<public URL>/exchange/keys`; prod reads the directory at `http://did-directory-prod:8080` and leaves `REQUIRE_GRANT_ERA` off.
 
 ## Migrating
 
