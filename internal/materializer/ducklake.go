@@ -294,10 +294,11 @@ func (m *DuckLakeMaterializer) ensureSchema(ctx context.Context) error {
 	}
 	defer func() { _ = os.Remove(evTmp) }()
 
-	// The partition/sort ALTERs must run ONLY when a table is first created, so
-	// check existence before building the DDL. The three decoded tables are only
-	// ever created by this block, so "exists" implies "already partitioned/sorted"
-	// (see setupStatements for why re-ALTERing is a crash, not a no-op).
+	// A decoded table's layout is declared in its CREATE, and only a missing table
+	// is created, so check existence before building the DDL: an existing table
+	// gets no layout statement at all (see setupStatements for why re-declaring
+	// layout with an ALTER is a crash, not a no-op, and for the one case an
+	// existing table can lack its layout).
 	exists := map[string]bool{}
 	for _, t := range []string{"signals", "events", "signals_latest", "events_latest"} {
 		ok, err := m.tableExists(ctx, "lake", t)
@@ -408,11 +409,12 @@ const (
 // setupStatements builds the ordered ensureSchema DDL given which of the three
 // decoded tables already exist (keyed "signals"/"events"/"signals_latest").
 //
-// The partition/sort layout is declared IN the CREATE (DuckLake 1.1 DDL), so a
-// table and its layout commit as one statement. With the old CREATE-then-ALTER
-// pair, each statement auto-committed on its own: an ALTER that failed after the
-// CREATE landed (catalog blip, pod killed) left a table the existence gate below
-// would never lay out — every later file unpartitioned and unsorted, silently.
+// The partition/sort layout is declared IN the CREATE (DDL the DuckDB 2.0 ducklake
+// extension accepts; on a 1.0 catalog it records the same partition and sort rows
+// the old ALTERs did), so a table and its layout commit as one statement. The old
+// CREATE-then-ALTER pair auto-committed each statement on its own, so an ALTER
+// that failed after the CREATE landed (catalog blip, pod killed) left a table
+// without its layout; see the trade-off below.
 //
 // Layout is emitted ONLY for a table that does not yet exist, and no SET
 // PARTITIONED BY / SET SORTED BY ALTER is ever re-issued. Those ALTERs are NOT
@@ -433,11 +435,13 @@ const (
 // partition, so a low-traffic (bucket, day) keeps its tiny files forever;
 // accepted for layout legibility.
 //
-// Trade-off: a decoded table created WITHOUT this layout (older code, partial
-// setup) would not be re-laid-out. That can't happen here because this block is
-// their only creator, so the existence gate is sufficient and simpler than reading
-// the live partition spec and ALTERing on drift. setupStatements is pure so the
-// idempotency guarantee is unit-testable without a live DuckLake.
+// Trade-off: an existing decoded table is never re-laid-out. This block can no
+// longer create one without its layout, but a table the old CREATE-then-ALTER pair
+// left without it stays that way: the existence gate skips it, and every later
+// file lands unpartitioned and unsorted. Re-declaring layout on boot is the crash
+// described above, so repairing such a table is a one-off manual ALTER, not
+// something this function does. setupStatements is pure so the idempotency
+// guarantee is unit-testable without a live DuckLake.
 func setupStatements(exists map[string]bool, sigTmp, evTmp string) []string {
 	var stmts []string
 	if !exists["signals"] {

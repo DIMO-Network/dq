@@ -19,10 +19,16 @@ import (
 // vehicles over two days with two signals per event, deliberately newest-first,
 // so a write that drops the sort shows up as inversions within a file.
 //
-// DuckDB 2.0.0's ducklake extension can lose the declared sort on inserts into
+// DuckDB 2.0's ducklake extension can lose the declared sort on inserts into
 // partitioned sorted tables (duckdb/ducklake#1740; din's arrival-order appends
-// hit it). dq is shielded because writeSignalParquet pre-sorts each batch by
-// subject before the INSERT; this test is what notices if that stops holding.
+// hit it). Only part of dq's order is shielded from that. writeSignalParquet
+// pre-sorts each batch by (subject, name, timestamp), which keeps files
+// subject-major, and subject-major is what row-group subject pruning needs.
+// Timestamp order within a subject is not shielded: the pre-sort puts name
+// before timestamp, so that order comes from DuckLake honoring lake.signals'
+// SORTED BY (subject, "timestamp"). With SORTED BY removed from the CREATE this
+// test fails, so it pins DuckLake's SORTED BY on dq's inserts, and it is what
+// notices if a ducklake#1740-class bug reaches them.
 func TestDuckLake_SignalsFilesSortedBySubject(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
