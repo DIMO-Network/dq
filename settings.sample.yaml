@@ -33,6 +33,11 @@ DUCKDB_MAX_CONNS: 0
 DUCKDB_EXTENSION_DIR: ""
 DUCKDB_TEMP_DIRECTORY: ""
 DUCKDB_S3_ENDPOINT: ""
+# Query fleet: how far back a source-filtered latest/availableSignals/dataSummary/
+# snapshot read scans (those bypass the signals_latest rollup). A Go duration —
+# no day unit, so 90 days is 2160h. Empty = 2160h; "0" disables the floor
+# (full-history scans).
+SOURCE_FILTER_LOOKBACK: ""
 
 # Materializer (post-fact decode loop: din raw_events -> decoded lake tables).
 # Enable on exactly one single-writer replica.

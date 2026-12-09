@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/DIMO-Network/dq/internal/graph/model"
+	"github.com/DIMO-Network/dq/internal/service/duck"
 )
 
 // eventNamePattern matches exactly 2 dotted segments, e.g. "behavior.harshBraking".
@@ -145,6 +146,20 @@ func validateEventArgs(did string, from, to time.Time, filter *model.EventFilter
 		}
 	}
 	return nil
+}
+
+// validateEventLimit resolves the events limit argument: omitted (nil) is
+// duck.DefaultEventQueryLimit, and a value outside [1, duck.MaxEventQueryLimit]
+// is an error. Clamping would make a truncated answer look complete: a caller
+// who asked for 50000 and got 10000 rows has no reason to page.
+func validateEventLimit(limit *int) (int, error) {
+	if limit == nil {
+		return duck.DefaultEventQueryLimit, nil
+	}
+	if *limit < 1 || *limit > duck.MaxEventQueryLimit {
+		return 0, ValidationError(fmt.Sprintf("limit must be between 1 and %d, got %d", duck.MaxEventQueryLimit, *limit))
+	}
+	return *limit, nil
 }
 
 func validateEventNameFilter(filter *model.StringValueFilter) error {

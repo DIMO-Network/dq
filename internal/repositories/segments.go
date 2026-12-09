@@ -11,7 +11,6 @@ import (
 	"github.com/DIMO-Network/dq/internal/service/qtypes"
 	"github.com/DIMO-Network/model-garage/pkg/vss"
 	"github.com/DIMO-Network/server-garage/pkg/gql/errorhandler"
-	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -274,18 +273,18 @@ func (r *Repository) GetSegments(ctx context.Context, did string, from, to time.
 		floatArgs, locationArgs := buildAggArgs(signalReqs)
 		var batchCounts []*qtypes.EventCountForRange
 		var batchAggs []*qtypes.AggSignalForRange
-		g, gctx := errgroup.WithContext(ctx)
-		g.Go(func() error {
-			var err error
-			batchCounts, err = r.query.GetEventCountsForRanges(gctx, did, ranges, eventNames)
-			return err
-		})
-		g.Go(func() error {
-			var err error
-			batchAggs, err = r.query.GetAggregatedSignalsForRanges(gctx, did, aggRanges, globalFrom, globalTo, floatArgs, locationArgs)
-			return err
-		})
-		if err := g.Wait(); err != nil {
+		err := runSegmentBatchQueries(ctx,
+			func(qctx context.Context) error {
+				var err error
+				batchAggs, err = r.query.GetAggregatedSignalsForRanges(qctx, did, aggRanges, globalFrom, globalTo, floatArgs, locationArgs)
+				return err
+			},
+			func(qctx context.Context) error {
+				var err error
+				batchCounts, err = r.query.GetEventCountsForRanges(qctx, did, ranges, eventNames)
+				return err
+			})
+		if err != nil {
 			return nil, handleDBError(ctx, err)
 		}
 		eventCountsBySeg = scatterEventCountsByIndex(batchCounts)
@@ -375,10 +374,23 @@ func capIdlingCandidates(segments []*model.Segment) []*model.Segment {
 	return segments
 }
 
-// buildSegmentRanges builds, for the batched summary fetch, each segment's
-// count range and agg range plus the global [from, to] envelope. aggRanges extend
-// the end by summaryEndBuffer for refuel/recharge, whose level signal can land just
-// after the trip ends.
+// runSegmentBatchQueries runs the two per-request batch queries SEQUENTIALLY
+// (scale review R3 #12). They used to run in an errgroup, holding 2 pooled
+// DuckDB connections per request against a DUCKDB_MAX_CONNS=6 pool that the
+// global admission limiter (MAX_CONCURRENT_REQUESTS=16) counts as ONE unit:
+// 3 concurrent segments/dailyActivity requests pinned the entire pool while
+// admission kept admitting, and the over-admitted requests parked inside
+// database/sql conn acquisition until MAX_REQUEST_DURATION cancelled them.
+// Sequential execution costs one round-trip of latency but restores the
+// 1-request-=-1-conn invariant the admission math assumes; total DB work is
+// unchanged.
+func runSegmentBatchQueries(ctx context.Context, aggQuery, countQuery func(context.Context) error) error {
+	if err := aggQuery(ctx); err != nil {
+		return err
+	}
+	return countQuery(ctx)
+}
+
 // clipSegments moves the start of every segment that began before floor up to
 // floor, with its duration recounted, so a segment's reported start and the
 // summaries read from it stay inside the token's window.
@@ -401,9 +413,11 @@ func clipSegments(segments []*model.Segment, floor *time.Time, to time.Time) {
 	}
 }
 
-// buildSegmentRanges returns each segment's event range and summary range and
-// their overall span. ceiling, when set, is the end of the token's window: a
-// summary extended past a segment's end stops there.
+// buildSegmentRanges returns, for the batched summary fetch, each segment's
+// event range and summary range and their overall span. Summary ranges extend
+// the end by summaryEndBuffer for refuel/recharge, whose level signal can land
+// just after the trip ends. ceiling, when set, is the end of the token's window:
+// a summary extended past a segment's end stops there.
 func buildSegmentRanges(segments []*model.Segment, to time.Time, extendSummaryEnd bool, ceiling *time.Time) (ranges, aggRanges []qtypes.TimeRange, globalFrom, globalTo time.Time) {
 	const summaryEndBuffer = 2 * time.Minute
 	ranges = make([]qtypes.TimeRange, len(segments))
@@ -806,18 +820,18 @@ func (r *Repository) batchDaySummaries(ctx context.Context, did string, days []d
 
 	var batchAggs []*qtypes.AggSignalForRange
 	var batchCounts []*qtypes.EventCountForRange
-	g, gctx := errgroup.WithContext(ctx)
-	g.Go(func() error {
-		var err error
-		batchAggs, err = r.query.GetAggregatedSignalsForRanges(gctx, did, ranges, globalFrom, globalTo, floatArgs, locationArgs)
-		return err
-	})
-	g.Go(func() error {
-		var err error
-		batchCounts, err = r.query.GetEventCountsForRanges(gctx, did, ranges, eventNames)
-		return err
-	})
-	if err := g.Wait(); err != nil {
+	err := runSegmentBatchQueries(ctx,
+		func(qctx context.Context) error {
+			var err error
+			batchAggs, err = r.query.GetAggregatedSignalsForRanges(qctx, did, ranges, globalFrom, globalTo, floatArgs, locationArgs)
+			return err
+		},
+		func(qctx context.Context) error {
+			var err error
+			batchCounts, err = r.query.GetEventCountsForRanges(qctx, did, ranges, eventNames)
+			return err
+		})
+	if err != nil {
 		return nil, nil, handleDBError(ctx, err)
 	}
 

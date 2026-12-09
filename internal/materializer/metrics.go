@@ -75,6 +75,16 @@ var (
 		Name: "dq_materializer_pass_errors_total",
 		Help: "RunOnce passes that returned an error (readDelta/commit/CAS); a sustained increase means the decode loop is wedged.",
 	})
+	// rollupRebuildRunning is 1 while an O(history) full-base rollup rebuild
+	// (LAKE_REBUILD_ROLLUP_ON_BOOT, a dirty-set overflow escalation, or the
+	// daily rollup's seed/reseed under MATERIALIZER_DAILY_ROLLUP_MODE=on) runs on
+	// the decode goroutine (R3 #20). Decode lag grows for the rebuild's
+	// duration; this gauge lets dashboards/alerts distinguish "rebuilding"
+	// from "wedged" and page on unexpectedly long rebuilds.
+	rollupRebuildRunning = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "dq_materializer_rollup_rebuild_running",
+		Help: "1 while a full-base rollup rebuild is running on the decode goroutine.",
+	})
 	// rollupRefreshSeconds tracks the cost of the decoupled signals_latest
 	// maintenance pass (FlushRollup): a bucket-partitioned recompute of every
 	// subject_bucket dirtied since the last flush, run OFF the decode commit. This
@@ -225,7 +235,7 @@ func registerMetrics() {
 			rawTypesRefreshSeconds, rawTypesRefreshErrorsTotal,
 			cursorResetsTotal, cursorSnapshotID,
 			headSnapshotID, cursorResetGap, blobMissingTotal, blobPoisonTotal,
-			phaseSeconds, progressReportErrorsTotal,
+			phaseSeconds, progressReportErrorsTotal, rollupRebuildRunning,
 			dailyRollupRefreshSeconds, dailyRollupRefreshTotal, dailyRollupWatermark,
 			dailyRollupLateSubjects, dailyRollupSideRows,
 		)
@@ -292,3 +302,44 @@ func observeCommitLag(oldestPending time.Time) {
 	}
 	commitLagSeconds.Set(time.Since(oldestPending).Seconds())
 }
+
+// rebuildDepth makes trackRollupRebuild reentrant: the boot path wraps the
+// signals+events rebuilds in ONE outer span (so the gauge cannot dip to 0
+// between them and reset the DQMaterializerRebuildLong `for:` timer), while
+// each Recompute* also self-wraps for its other callers. The gauge reports
+// 1 whenever any rebuild span is open.
+var (
+	rebuildDepth   int64
+	rebuildDepthMu sync.Mutex
+)
+
+// trackRollupRebuild wraps a full-base rollup rebuild with the
+// rebuild-running gauge (R3 #20), guaranteeing the gauge drops back to 0 on
+// any exit path so a failed rebuild can never leave a stuck 1. Reentrant —
+// see rebuildDepth.
+func trackRollupRebuild(fn func() error) error {
+	defer beginRollupRebuild()()
+	return fn()
+}
+
+// beginRollupRebuild opens one rebuild span and returns the func that closes
+// it, for a caller that defers the close (`defer beginRollupRebuild()()`)
+// rather than wrapping a closure. Same reentrancy as trackRollupRebuild.
+func beginRollupRebuild() (end func()) {
+	rebuildDepthMu.Lock()
+	rebuildDepth++
+	rollupRebuildRunning.Set(1)
+	rebuildDepthMu.Unlock()
+	return func() {
+		rebuildDepthMu.Lock()
+		rebuildDepth--
+		if rebuildDepth == 0 {
+			rollupRebuildRunning.Set(0)
+		}
+		rebuildDepthMu.Unlock()
+	}
+}
+
+// TrackRollupRebuild is the exported reentrant wrapper for callers outside
+// the package (the boot path wraps both rebuilds in one span).
+func TrackRollupRebuild(fn func() error) error { return trackRollupRebuild(fn) }

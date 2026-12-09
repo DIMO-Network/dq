@@ -12,11 +12,38 @@ import (
 	"github.com/DIMO-Network/model-garage/pkg/vss"
 )
 
-// GetEvents returns events for a subject in [from, to), newest first, over the
-// deduped decoded events in the DuckLake catalog (lake.events).
-func (q *Queries) GetEvents(ctx context.Context, subject string, from, to time.Time, filter *model.EventFilter) ([]*vss.Event, error) {
+// Event query row bounds (scale review R3 #4). GetEvents was the one
+// materializing read with no LIMIT: a from=2020 window on a high-rate event
+// producer sorted + window-deduped millions of rows inside DuckDB (the QUALIFY
+// dedup blocks Top-N pushdown), pinned 1 of the 6 pooled connections for the
+// whole scan, then landed the full set on the Go heap in one unary response.
+// The API takes a limit in [1, MaxEventQueryLimit] and rejects anything else
+// (repositories.validateEventLimit); omitted means DefaultEventQueryLimit.
+// Newest rows win under the cap, in a total order (eventOrderBy), so a
+// truncated caller pages with the recipe in schema/events.graphqls.
+const (
+	DefaultEventQueryLimit = 1000
+	MaxEventQueryLimit     = 10000
+)
+
+// eventOrderBy is GetEvents' row order: newest first, then a tiebreak on the
+// columns that identify an event at one instant. LakeEventsDeduped keeps one
+// row per (subject, timestamp, name, source), so the order is total; the
+// cloud_event_id term only makes that explicit. A deterministic order is what
+// makes "next `to` = oldest returned timestamp + 1µs, skip what you have" lose
+// nothing when a page ends inside a tie.
+const eventOrderBy = "timestamp DESC, name, source, cloud_event_id"
+
+// GetEvents returns up to limit events for a subject in [from, to), in
+// eventOrderBy order, over the deduped decoded events in the DuckLake catalog
+// (lake.events). The API validates limit; for internal callers limit<=0
+// applies DefaultEventQueryLimit, so the query is never unbounded.
+func (q *Queries) GetEvents(ctx context.Context, subject string, from, to time.Time, filter *model.EventFilter, limit int) ([]*vss.Event, error) {
 	defer observeLakeRead("events", time.Now())
 	events := []*vss.Event{}
+	if limit <= 0 {
+		limit = DefaultEventQueryLimit
+	}
 
 	conds := []string{
 		// subject_bucket pruning lives inside LakeEventsDeduped (B1).
@@ -28,13 +55,11 @@ func (q *Queries) GetEvents(ctx context.Context, subject string, from, to time.T
 	conds, args = appendEventFilterConds(conds, args, filter)
 
 	// tags is a parquet list; serialize to JSON in SQL so it round-trips
-	// through database/sql as a plain string. No LIMIT: GetEvents
-	// returns every matching event and the GraphQL Events query exposes no
-	// limit/cursor, so a silent cap would lose data. The real
-	// blow-up risk — a fleet-wide scan — is removed by the subject_bucket prune
-	// above; a single vehicle's events over the window stay bounded by its activity.
+	// through database/sql as a plain string. The subject_bucket prune inside
+	// LakeEventsDeduped bounds the scan to one vehicle; the LIMIT bounds the
+	// materialized result (R3 #4).
 	stmt := "SELECT name, source, timestamp, duration_ns, metadata, CAST(to_json(tags) AS VARCHAR) FROM " + LakeEventsDeduped(subject) +
-		" WHERE " + strings.Join(conds, " AND ") + " ORDER BY timestamp DESC"
+		" WHERE " + strings.Join(conds, " AND ") + " ORDER BY " + eventOrderBy + " LIMIT " + fmt.Sprintf("%d", limit)
 
 	rows, err := q.svc.queryLake(ctx, "events", stmt, args...)
 	if err != nil {
@@ -162,7 +187,19 @@ func (q *Queries) GetEventCountsForRanges(ctx context.Context, subject string, r
 // rather than here: an O(distinct-names) rollup read and a full-history scan are
 // different queries, and one request can do both (the empty-rollup fallback
 // below), so a single op here would be a blend of the two plus their sum.
-func (q *Queries) GetEventSummaries(ctx context.Context, subject string) ([]*qtypes.EventSummary, error) {
+//
+// signalFilter is dataSummary's filter. Its source does not filter events (it
+// never has: the argument is a SignalFilter), but when it is set the signal
+// summaries are floored at now-SOURCE_FILTER_LOOKBACK (R3 #9), so the event
+// summaries take the same floor and one dataSummary response covers one
+// window (#79 I2). The floored summaries come from the base scan: the rollup
+// holds all-time counts only.
+func (q *Queries) GetEventSummaries(ctx context.Context, subject string, signalFilter *model.SignalFilter) ([]*qtypes.EventSummary, error) {
+	if !noSourceFilter(signalFilter) {
+		if floor := q.sourceLookbackCond(); floor != "" {
+			return q.getEventSummariesLake(ctx, subject, floor)
+		}
+	}
 	if q.eventsRollupAvailable(ctx) {
 		summaries, err := q.getEventSummariesRollup(ctx, subject)
 		if err != nil {
@@ -179,19 +216,20 @@ func (q *Queries) GetEventSummaries(ctx context.Context, subject string) ([]*qty
 		// correct (a genuinely-eventless vehicle just does one extra, bucket-pruned,
 		// empty scan) rather than transiently reporting zero events for a vehicle that
 		// has them. The rollup fast-path still serves every populated subject.
-		return q.getEventSummariesLake(ctx, subject)
+		return q.getEventSummariesLake(ctx, subject, "")
 	}
-	return q.getEventSummariesLake(ctx, subject)
+	return q.getEventSummariesLake(ctx, subject, "")
 }
 
 // getEventSummariesLake computes the event summaries directly from the deduped base
 // table. This scans every event date partition for the subject (pruned to one bucket
-// via LakeEventsDeduped). It is the pre-rollup path, kept as the fallback.
-func (q *Queries) getEventSummariesLake(ctx context.Context, subject string) ([]*qtypes.EventSummary, error) {
+// via LakeEventsDeduped). It is the pre-rollup path, kept as the fallback, and the
+// floored path for a source-filtered dataSummary (cond is the lookback floor, or "").
+func (q *Queries) getEventSummariesLake(ctx context.Context, subject, cond string) ([]*qtypes.EventSummary, error) {
 	defer observeLakeRead("eventSummariesScan", time.Now())
 	stmt := "SELECT name, CAST(count(*) AS UBIGINT) AS count, min(timestamp) AS first_seen, max(timestamp) AS last_seen FROM " + LakeEventsDeduped(subject) +
 		// All-time scan still prunes to one bucket: subject_bucket lives inside LakeEventsDeduped (B1).
-		" WHERE subject = ? GROUP BY name ORDER BY name"
+		" WHERE subject = ?" + andCond(cond) + " GROUP BY name ORDER BY name"
 	return q.scanEventSummaries(ctx, "eventSummariesScan", stmt, subject)
 }
 

@@ -19,12 +19,26 @@ extend type Query {
     filter is the filter to apply to the events.
     """
     filter: EventFilter
+    """
+    limit is the most events returned: from 1 to 10000, default 1000. Any
+    other value is an error.
+
+    Events come newest first. Events with the same timestamp are ordered by
+    name, then source, and no two events of a vehicle share all three.
+
+    A response with exactly `limit` events may be truncated. To get the next
+    page, repeat the query with `to` set to the oldest returned timestamp plus
+    one microsecond, and drop the events you already have (same timestamp,
+    name and source); they come first. If every event in a page has the same
+    timestamp, raise `limit`, or the next page repeats this one.
+    """
+    limit: Int = 1000
   ): [Event!]
     @requiresVehicleToken
     @requiresAllOfPrivileges(
       privileges: [VEHICLE_NON_LOCATION_DATA, VEHICLE_ALL_TIME_LOCATION]
     )
-    @mcpTool(name: "get_events", description: "Get discrete events for a vehicle in a time range. Returns event name, source, timestamp, duration, and optional metadata.", selection: "timestamp name source durationNs metadata")
+    @mcpTool(name: "get_events", description: "Get discrete events for a vehicle in a time range, newest first. Returns event name, source, timestamp, duration, and optional metadata. Returns at most `limit` events (1 to 10000, default 1000): a response with exactly `limit` events may be truncated, so do not report its count as a total. For the next page, set `to` to the oldest returned timestamp plus one microsecond and drop events already seen.", selection: "timestamp name source durationNs metadata")
 }
 
 type Event {

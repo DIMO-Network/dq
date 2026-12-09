@@ -100,6 +100,28 @@ spec:
               (72h), past which the cursor resets and un-decoded data is skipped
               permanently. For how late the PRODUCERS are (a different question),
               see dq_materializer_event_age_seconds.
+        - alert: DQMaterializerRebuildLong
+          # R3 #20: a full-base rollup rebuild runs on the decode goroutine —
+          # LAKE_REBUILD_ROLLUP_ON_BOOT, a dirty-set overflow escalation, or the
+          # daily rollup's seed/reseed (MATERIALIZER_DAILY_ROLLUP_MODE=on) — and
+          # decode lag grows for its whole duration while the pod stays Ready. The
+          # gauge distinguishes "rebuilding" from "wedged"; page only when a
+          # rebuild runs far past the expected worst case.
+          expr: max(dq_materializer_rollup_rebuild_running) == 1
+          for: 2h
+          labels:
+            severity: warning
+          annotations:
+            summary: full rollup rebuild running for over 2h
+            description: >-
+              An O(history) signals_latest/events_latest rebuild has been
+              running for over 2 hours on the single decode goroutine. Decode
+              lag grows for its entire duration (DQMaterializerDecodeLag will
+              follow). Check whether the rebuild is progressing (the
+              materializer logs which rebuild started: the boot rebuild, an
+              overflow escalation, or a daily-rollup seed). If
+              LAKE_REBUILD_ROLLUP_ON_BOOT started it, consider restarting the
+              materializer without it.
         - alert: DQMaterializerStalled
           # Label algebra matters here (H1): bare `and` intersects on ALL labels,
           # and rate() over a differently-labeled counter never matches an

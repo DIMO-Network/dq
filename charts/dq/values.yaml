@@ -88,6 +88,11 @@ env:
   # for longer than the longest token lifetime (2 hours).
   DIRECTORY_URL: http://did-directory-dev:8080
   REQUIRE_GRANT_ERA: 'false'
+  # How far back a source-filtered latest/availableSignals/dataSummary/snapshot
+  # read scans: those bypass the signals_latest rollup, so without a floor one
+  # filter{source} is a full-history scan. A Go duration (no day unit); 2160h is
+  # the built-in 90-day default, '0' disables the floor. Query fleet only.
+  SOURCE_FILTER_LOOKBACK: 2160h
   MATERIALIZER_ENABLED: 'false'
   MATERIALIZER_POLL_INTERVAL: 15s
   # DuckDB runtime sizing (CHD-20). memory_limit must be ~75% of the pod memory

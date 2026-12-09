@@ -392,6 +392,11 @@ func (m *DuckLakeMaterializer) RunDailyRollupRefresh(ctx context.Context, bounda
 // clear. This is the RecomputeRollup cost class, run once at enable (and on
 // operator reseed: delete the watermark row).
 func (m *DuckLakeMaterializer) seedDailyRollup(ctx context.Context, boundary time.Time) error {
+	// Under mode on this is the O(history) rebuild the rebuild-running gauge
+	// and DQMaterializerRebuildLong exist for (R3 #20): RecomputeRollup is
+	// refused in this mode, so the seed and the late-overflow reseed are the
+	// only full-base signals_latest rebuilds left on the decode goroutine.
+	defer beginRollupRebuild()()
 	m.log.Info().Time("boundary", boundary).
 		Msg("seeding the daily rollup (bounded full recompute; one-time, O(history))")
 	if err := m.execRetryConflict(ctx, "DELETE FROM lake.signals_latest"); err != nil {

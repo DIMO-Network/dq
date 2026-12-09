@@ -41,8 +41,8 @@ func TestSetupStatements_LayoutOnlyOnFirstCreation(t *testing.T) {
 		}
 		if strings.Contains(s, "CREATE TABLE IF NOT EXISTS lake.signals_latest") ||
 			strings.Contains(s, "CREATE TABLE IF NOT EXISTS lake.events_latest") {
-			if !strings.Contains(s, "PARTITIONED BY (subject_bucket)") {
-				t.Fatalf("rollup CREATE must declare its partitioning; got: %s", s)
+			if !strings.Contains(s, "PARTITIONED BY (subject_bucket) SORTED BY (subject)") {
+				t.Fatalf("rollup CREATE must declare its partitioning and its subject sort (scale review #4); got: %s", s)
 			}
 		}
 	}

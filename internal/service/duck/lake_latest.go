@@ -137,6 +137,7 @@ func (q *Queries) getLatestSignalsLake(ctx context.Context, subject string, late
 	// in every UNION arm below.
 	srcCond, srcArgs := signalSourceCond("source", latestArgs.Filter)
 	dedup := LakeSignalsDeduped(subject, srcCond)
+	lookback := andCond(q.sourceLookbackCond()) // R3 #9: floor the fallback scan
 
 	var stmts []string
 	var args []any
@@ -147,8 +148,8 @@ func (q *Queries) getLatestSignalsLake(ctx context.Context, subject string, late
 				coalesce(arg_max(value_number, timestamp), 0) AS value_number,
 				coalesce(arg_max(value_string, timestamp), '') AS value_string,
 				0.0 AS loc_lat, 0.0 AS loc_lon, 0.0 AS loc_hdop, 0.0 AS loc_heading, %s AS loc_ts
-			FROM %s WHERE subject = ? AND name IN (%s) GROUP BY name`,
-			epochLiteral, dedup, placeholders(len(names))))
+			FROM %s WHERE subject = ? AND name IN (%s)%s GROUP BY name`,
+			epochLiteral, dedup, placeholders(len(names)), lookback))
 		args = append(args, srcArgs...)
 		args = append(args, subject)
 		for _, n := range names {
@@ -166,8 +167,8 @@ func (q *Queries) getLatestSignalsLake(ctx context.Context, subject string, late
 				coalesce(arg_max(loc_hdop, timestamp) FILTER (WHERE %[1]s), 0) AS loc_hdop,
 				coalesce(arg_max(loc_heading, timestamp) FILTER (WHERE %[1]s), 0) AS loc_heading,
 				coalesce(max(timestamp) FILTER (WHERE %[1]s), %[2]s) AS loc_ts
-			FROM %[3]s WHERE subject = ? AND name IN (%[4]s) GROUP BY name`,
-			lakeNonZeroLoc, epochLiteral, dedup, placeholders(len(names))))
+			FROM %[3]s WHERE subject = ? AND name IN (%[4]s)%[5]s GROUP BY name`,
+			lakeNonZeroLoc, epochLiteral, dedup, placeholders(len(names)), lookback))
 		args = append(args, srcArgs...)
 		args = append(args, subject)
 		for _, n := range names {
@@ -175,7 +176,7 @@ func (q *Queries) getLatestSignalsLake(ctx context.Context, subject string, late
 		}
 	}
 	if latestArgs.IncludeLastSeen {
-		stmt, a := lakeLastSeenQuery(subject, srcCond, srcArgs)
+		stmt, a := lakeLastSeenQuery(subject, srcCond, srcArgs, lookback)
 		stmts = append(stmts, stmt)
 		args = append(args, a...)
 	}
@@ -188,6 +189,7 @@ func (q *Queries) getAllLatestSignalsLake(ctx context.Context, subject string, f
 	// precedes the outer subject arg in both UNION arms.
 	srcCond, srcArgs := signalSourceCond("source", filter)
 	dedup := LakeSignalsDeduped(subject, srcCond)
+	lookback := andCond(q.sourceLookbackCond()) // R3 #9: floor the fallback scan
 	// loc_ts (Item 2) carries the (0,0)-filtered latest-fix time so the snapshot
 	// consumer stamps the location VALUE with the fix time, not the unfiltered
 	// max(timestamp) — a trailing (0,0) reading would otherwise report the last
@@ -201,13 +203,13 @@ func (q *Queries) getAllLatestSignalsLake(ctx context.Context, subject string, f
 			coalesce(arg_max(loc_hdop, timestamp) FILTER (WHERE %[1]s), 0) AS loc_hdop,
 			coalesce(arg_max(loc_heading, timestamp) FILTER (WHERE %[1]s), 0) AS loc_heading,
 			coalesce(max(timestamp) FILTER (WHERE %[1]s), %[3]s) AS loc_ts
-		FROM %[2]s WHERE subject = ? GROUP BY name`,
-		lakeNonZeroLoc, dedup, epochLiteral)
+		FROM %[2]s WHERE subject = ?%[4]s GROUP BY name`,
+		lakeNonZeroLoc, dedup, epochLiteral, lookback)
 	var args []any
 	args = append(args, srcArgs...)
 	args = append(args, subject)
 
-	lastSeenStmt, lastSeenArgs := lakeLastSeenQuery(subject, srcCond, srcArgs)
+	lastSeenStmt, lastSeenArgs := lakeLastSeenQuery(subject, srcCond, srcArgs, lookback)
 	stmt := mainStmt + " UNION ALL " + lastSeenStmt + " ORDER BY name"
 	args = append(args, lastSeenArgs...)
 	return q.querySignals(ctx, stmt, args)
@@ -218,13 +220,13 @@ func (q *Queries) getAllLatestSignalsLake(ctx context.Context, subject string, f
 // precomputed lastSeen rows. srcCond is folded into the dedup subquery (Item 1),
 // so its bind arg precedes the subject arg. loc_ts is epoch (the lastSeen row
 // carries no location value).
-func lakeLastSeenQuery(subject, srcCond string, srcArgs []any) (string, []any) {
+func lakeLastSeenQuery(subject, srcCond string, srcArgs []any, lookback string) (string, []any) {
 	stmt := fmt.Sprintf(
 		`SELECT %[1]s AS name, coalesce(max(timestamp), %[2]s) AS ts,
 			0.0 AS value_number, '' AS value_string,
 			0.0 AS loc_lat, 0.0 AS loc_lon, 0.0 AS loc_hdop, 0.0 AS loc_heading, %[2]s AS loc_ts
-		FROM %[3]s WHERE subject = ?`,
-		sqlString(model.LastSeenField), epochLiteral, LakeSignalsDeduped(subject, srcCond))
+		FROM %[3]s WHERE subject = ?%[4]s`,
+		sqlString(model.LastSeenField), epochLiteral, LakeSignalsDeduped(subject, srcCond), lookback)
 	args := make([]any, 0, len(srcArgs)+1)
 	args = append(args, srcArgs...)
 	args = append(args, subject)
@@ -236,7 +238,8 @@ func (q *Queries) getAvailableSignalsLake(ctx context.Context, subject string, f
 	// Source filter folded into the dedup subquery (Item 1): its bind arg precedes
 	// the outer subject arg.
 	srcCond, srcArgs := signalSourceCond("source", filter)
-	stmt := fmt.Sprintf("SELECT DISTINCT name FROM %s WHERE subject = ? ORDER BY name", LakeSignalsDeduped(subject, srcCond))
+	stmt := fmt.Sprintf("SELECT DISTINCT name FROM %s WHERE subject = ?%s ORDER BY name",
+		LakeSignalsDeduped(subject, srcCond), andCond(q.sourceLookbackCond())) // R3 #9
 	args := make([]any, 0, len(srcArgs)+1)
 	args = append(args, srcArgs...)
 	args = append(args, subject)
@@ -264,8 +267,8 @@ func (q *Queries) getSignalSummariesLake(ctx context.Context, subject string, fi
 	srcCond, srcArgs := signalSourceCond("source", filter)
 	stmt := fmt.Sprintf(
 		`SELECT name, CAST(count(*) AS UBIGINT) AS count, min(timestamp), max(timestamp)
-		FROM %s WHERE subject = ? GROUP BY name ORDER BY name`,
-		LakeSignalsDeduped(subject, srcCond))
+		FROM %s WHERE subject = ?%s GROUP BY name ORDER BY name`,
+		LakeSignalsDeduped(subject, srcCond), andCond(q.sourceLookbackCond())) // R3 #9
 	args := make([]any, 0, len(srcArgs)+1)
 	args = append(args, srcArgs...)
 	args = append(args, subject)

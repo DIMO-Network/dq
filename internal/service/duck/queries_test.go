@@ -133,5 +133,10 @@ func newQueriesHarness(t *testing.T) (string, *Service, *Queries) {
 		cloud_event_id VARCHAR, type VARCHAR, data_version VARCHAR, name VARCHAR,
 		timestamp TIMESTAMPTZ, duration_ns UBIGINT, metadata VARCHAR, tags VARCHAR[])`)
 	require.NoError(t, err)
-	return dir, svc, NewLakeQueries(svc)
+	// Lookback disabled in the harness: several suites seed FIXED calendar
+	// dates (e.g. round2's 2026-06-01), which would silently age past the 90d
+	// SOURCE_FILTER_LOOKBACK default and start failing months later with zero
+	// code change. The floor's behavior has its own Now()-relative coverage
+	// in tests/ducklake_source_lookback_test.go.
+	return dir, svc, NewLakeQueries(svc).WithSourceFilterLookback(0)
 }

@@ -36,6 +36,12 @@ type SignalRow struct {
 	LocLon        float64   `parquet:"loc_lon"`
 	LocHDOP       float64   `parquet:"loc_hdop"`
 	LocHeading    float64   `parquet:"loc_heading"`
+	// RawTimestamp is the payload timestamp the partition clamp replaced, set
+	// only on a clamped row (decodedBatch.clampedSignals). It is not a table
+	// column: it rides the clamped probe parquet as raw_ts
+	// (writeClampedSignalParquet) so the anti-join can find a pre-clamp copy
+	// stored at that time.
+	RawTimestamp time.Time `parquet:"-"`
 }
 
 // EventRow is the decoded event parquet schema
@@ -55,6 +61,8 @@ type EventRow struct {
 	DurationNs    uint64    `parquet:"duration_ns"`
 	Metadata      string    `parquet:"metadata"`
 	Tags          []string  `parquet:"tags,list"`
+	// RawTimestamp mirrors SignalRow.RawTimestamp for clamped events.
+	RawTimestamp time.Time `parquet:"-"`
 }
 
 // writeSignalParquet encodes signal rows sorted by (subject, name,
@@ -99,6 +107,69 @@ func writeEventParquet(rows []EventRow) ([]byte, error) {
 		)
 	})
 	return writeParquet(rows,
+		pq.Compression(&zstd.Codec{}),
+		pq.BloomFilters(pq.SplitBlockFilter(subjectBloomFilterBitsPerValue, "subject")),
+	)
+}
+
+// clampedSignalRow is a clamped signal as staged for its anti-join: every
+// table column plus raw_ts, the payload timestamp the clamp replaced. The
+// INSERT selects every column but raw_ts (antiJoinInsertClamped).
+type clampedSignalRow struct {
+	SignalRow
+	RawTS time.Time `parquet:"raw_ts,timestamp(microsecond)"`
+}
+
+// clampedEventRow is clampedSignalRow for events.
+type clampedEventRow struct {
+	EventRow
+	RawTS time.Time `parquet:"raw_ts,timestamp(microsecond)"`
+}
+
+// rawOrAnchor is a clamped row's raw timestamp, or its stored timestamp when
+// the raw one is unset, so raw_ts is always a valid instant.
+func rawOrAnchor(raw, anchor time.Time) time.Time {
+	if raw.IsZero() {
+		return anchor
+	}
+	return raw
+}
+
+// writeClampedSignalParquet encodes clamped signal rows with their raw_ts
+// column, in writeSignalParquet's order. Unlike writeSignalParquet it sorts a
+// staged copy and leaves the caller's slice as it was.
+func writeClampedSignalParquet(rows []SignalRow) ([]byte, error) {
+	staged := make([]clampedSignalRow, len(rows))
+	for i := range rows {
+		staged[i] = clampedSignalRow{SignalRow: rows[i], RawTS: rawOrAnchor(rows[i].RawTimestamp, rows[i].Timestamp)}
+	}
+	slices.SortFunc(staged, func(a, b clampedSignalRow) int {
+		return cmp.Or(
+			cmp.Compare(a.Subject, b.Subject),
+			cmp.Compare(a.Name, b.Name),
+			a.Timestamp.Compare(b.Timestamp),
+		)
+	})
+	return writeParquet(staged,
+		pq.Compression(&zstd.Codec{}),
+		pq.BloomFilters(pq.SplitBlockFilter(subjectBloomFilterBitsPerValue, "subject")),
+	)
+}
+
+// writeClampedEventParquet is writeClampedSignalParquet for events.
+func writeClampedEventParquet(rows []EventRow) ([]byte, error) {
+	staged := make([]clampedEventRow, len(rows))
+	for i := range rows {
+		staged[i] = clampedEventRow{EventRow: rows[i], RawTS: rawOrAnchor(rows[i].RawTimestamp, rows[i].Timestamp)}
+	}
+	slices.SortFunc(staged, func(a, b clampedEventRow) int {
+		return cmp.Or(
+			cmp.Compare(a.Subject, b.Subject),
+			cmp.Compare(a.Name, b.Name),
+			a.Timestamp.Compare(b.Timestamp),
+		)
+	})
+	return writeParquet(staged,
 		pq.Compression(&zstd.Codec{}),
 		pq.BloomFilters(pq.SplitBlockFilter(subjectBloomFilterBitsPerValue, "subject")),
 	)

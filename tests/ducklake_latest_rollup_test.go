@@ -6,8 +6,10 @@
 package tests
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -207,4 +209,46 @@ func TestDuckLake_DirtySetOverflow_EscalatesToFullRebuild(t *testing.T) {
 			"subject %s missing from rollup after overflow escalation", s)
 		assert.Equal(t, float64(10*(i+1)), v)
 	}
+}
+
+// lockedBuffer is a goroutine-safe log sink for asserting on log lines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// DQMaterializerRebuildLong tells operators the materializer logs which
+// rebuild started; the events_latest overflow escalation must say so when it
+// starts, like the boot rebuild and the daily seed do.
+func TestDuckLake_EventRollupOverflowLogsRebuildStart(t *testing.T) {
+	ctx := context.Background()
+	svc := newLakeService(t, t.TempDir())
+	db := svc.DB()
+
+	ts := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	for i := range 3 {
+		subject := fmt.Sprintf("did:erc721:137:%s:%d", vehicleNFT.Hex(), 300+i)
+		seedRawEvent(t, svc, deviceEvents(fmt.Sprintf("ovl-%d", i), subject, ts, eventAt(evEngineBlock, ts)))
+	}
+	logs := &lockedBuffer{}
+	mat, err := materializer.NewDuckLakeMaterializer(ctx, db, zerolog.New(logs))
+	require.NoError(t, err)
+	mat.WithMaxDirtySubjects(1)
+	runner := materializer.New(materializer.Config{ChainID: 137, VehicleNFTAddress: vehicleNFT}, zerolog.Nop()).
+		WithDuckLake(mat)
+	require.Positive(t, drainRunner(t, ctx, runner))
+	require.NoError(t, mat.FlushEventRollup(ctx))
+	assert.Contains(t, logs.String(), "rebuilding events_latest from the full base")
 }

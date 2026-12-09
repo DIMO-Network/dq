@@ -146,7 +146,7 @@ type ComplexityRoot struct {
 		CloudEvents              func(childComplexity int, subject string, limit *int, filter *model.CloudEventFilter) int
 		DailyActivity            func(childComplexity int, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, timezone *string) int
 		DataSummary              func(childComplexity int, subject string, filter *model.SignalFilter) int
-		Events                   func(childComplexity int, subject string, from time.Time, to time.Time, filter *model.EventFilter) int
+		Events                   func(childComplexity int, subject string, from time.Time, to time.Time, filter *model.EventFilter, limit *int) int
 		LatestCloudEvent         func(childComplexity int, subject string, filter *model.CloudEventFilter) int
 		LatestSignals            func(childComplexity int, subject string, filter *model.SignalFilter) int
 		Segments                 func(childComplexity int, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, limit *int, after *time.Time) int
@@ -466,7 +466,7 @@ type QueryResolver interface {
 	LatestCloudEvent(ctx context.Context, subject string, filter *model.CloudEventFilter) (*CloudEventWrapper, error)
 	CloudEvents(ctx context.Context, subject string, limit *int, filter *model.CloudEventFilter) ([]*CloudEventWrapper, error)
 	AvailableCloudEventTypes(ctx context.Context, subject string, filter *model.CloudEventFilter) ([]*model.CloudEventTypeSummary, error)
-	Events(ctx context.Context, subject string, from time.Time, to time.Time, filter *model.EventFilter) ([]*model.Event, error)
+	Events(ctx context.Context, subject string, from time.Time, to time.Time, filter *model.EventFilter, limit *int) ([]*model.Event, error)
 	LatestSignals(ctx context.Context, subject string, filter *model.SignalFilter) (*model.LatestSignals, error)
 	Segments(ctx context.Context, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, limit *int, after *time.Time) ([]*model.Segment, error)
 	DailyActivity(ctx context.Context, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, timezone *string) ([]*model.DailyActivity, error)
@@ -1056,7 +1056,7 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 			return 0, false
 		}
 
-		return e.ComplexityRoot.Query.Events(childComplexity, args["subject"].(string), args["from"].(time.Time), args["to"].(time.Time), args["filter"].(*model.EventFilter)), true
+		return e.ComplexityRoot.Query.Events(childComplexity, args["subject"].(string), args["from"].(time.Time), args["to"].(time.Time), args["filter"].(*model.EventFilter), args["limit"].(*int)), true
 
 	case "Query.latestCloudEvent":
 		if e.ComplexityRoot.Query.LatestCloudEvent == nil {
@@ -3415,6 +3415,10 @@ type Query {
     @mcpExample(description: "Hourly average speed over a time range", query: "query TimeSeries($subject:String!,$from:Time!,$to:Time!) { signals(subject:$subject,interval:\"1h\",from:$from,to:$to) { timestamp speed(agg:AVG) } }")
   """
   SignalsLatest returns the latest signals for a given vehicle DID.
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default), so a source that has not
+  reported in that window returns nothing here.
   """
   signalsLatest(subject: String!, filter: SignalFilter): SignalCollection
     @requiresVehicleToken
@@ -3422,6 +3426,10 @@ type Query {
     @mcpExample(description: "Latest speed and battery charge", query: "query Latest($subject:String!) { signalsLatest(subject:$subject) { lastSeen speed{timestamp value} powertrainTractionBatteryStateOfChargeCurrent{timestamp value} } }")
   """
   availableSignals returns a list of queryable signal names that have stored data for a given vehicle DID.
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default), so a source that has not
+  reported in that window returns nothing here.
   """
   availableSignals(subject: String!, filter: SignalFilter): [String!]
     @requiresVehicleToken
@@ -3429,6 +3437,11 @@ type Query {
 
   """
   data summary of all signals for a given vehicle DID
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default). That window applies to the
+  whole response: the signal counts, the event summaries (which are not filtered
+  by source) and firstSeen.
   """
   dataSummary(subject: String!, filter: SignalFilter): DataSummary
     @requiresVehicleToken
@@ -3436,6 +3449,10 @@ type Query {
 
   """
   signalsSnapshot returns the latest value of every available signal for a vehicle, along with when any signal was last seen.
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default), so a source that has not
+  reported in that window returns nothing here.
   """
   signalsSnapshot(subject: String!, filter: SignalFilter): SignalsSnapshotResponse
     @requiresVehicleToken
@@ -3646,6 +3663,12 @@ input SignalFilter {
   Filter signals by source DID: a connection's ethr DID, such as
   "did:ethr:137:0xcd445F4c6bDAD32b68a2939b912150Fe3C88803E", or the DID of a
   source that writes under a grant, such as "did:web:relay.example".
+
+  On signalsLatest, latestSignals, availableSignals, dataSummary and
+  signalsSnapshot, a source filter reads only the last 90 days of data (the
+  server's SOURCE_FILTER_LOOKBACK setting; 90 days by default). An empty answer
+  there means the source sent nothing in that window, not that it never did.
+  Time-range queries such as signals are not affected.
   """
   source: String
 }
@@ -3924,12 +3947,26 @@ extend type Query {
     filter is the filter to apply to the events.
     """
     filter: EventFilter
+    """
+    limit is the most events returned: from 1 to 10000, default 1000. Any
+    other value is an error.
+
+    Events come newest first. Events with the same timestamp are ordered by
+    name, then source, and no two events of a vehicle share all three.
+
+    A response with exactly ` + "`" + `limit` + "`" + ` events may be truncated. To get the next
+    page, repeat the query with ` + "`" + `to` + "`" + ` set to the oldest returned timestamp plus
+    one microsecond, and drop the events you already have (same timestamp,
+    name and source); they come first. If every event in a page has the same
+    timestamp, raise ` + "`" + `limit` + "`" + `, or the next page repeats this one.
+    """
+    limit: Int = 1000
   ): [Event!]
     @requiresVehicleToken
     @requiresAllOfPrivileges(
       privileges: [VEHICLE_NON_LOCATION_DATA, VEHICLE_ALL_TIME_LOCATION]
     )
-    @mcpTool(name: "get_events", description: "Get discrete events for a vehicle in a time range. Returns event name, source, timestamp, duration, and optional metadata.", selection: "timestamp name source durationNs metadata")
+    @mcpTool(name: "get_events", description: "Get discrete events for a vehicle in a time range, newest first. Returns event name, source, timestamp, duration, and optional metadata. Returns at most ` + "`" + `limit` + "`" + ` events (1 to 10000, default 1000): a response with exactly ` + "`" + `limit` + "`" + ` events may be truncated, so do not report its count as a total. For the next page, set ` + "`" + `to` + "`" + ` to the oldest returned timestamp plus one microsecond and drop events already seen.", selection: "timestamp name source durationNs metadata")
 }
 
 type Event {
@@ -3981,6 +4018,10 @@ input EventFilter {
 
   Names are not validated against a signal catalog, and the accessor decides which
   stored value is returned, not the signal's declared type.
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default), so a source that has not
+  reported in that window returns nothing here.
   """
   latestSignals(subject: String!, filter: SignalFilter): LatestSignals
     @requiresVehicleToken
@@ -6326,6 +6367,11 @@ func (ec *executionContext) field_Query_events_args(ctx context.Context, rawArgs
 		return nil, err
 	}
 	args["filter"] = arg3
+	arg4, err := graphql.ProcessArgField(ctx, rawArgs, "limit", ec.unmarshalOInt2ᚖint)
+	if err != nil {
+		return nil, err
+	}
+	args["limit"] = arg4
 	return args, nil
 }
 
@@ -11175,7 +11221,7 @@ func (ec *executionContext) _Query_events(ctx context.Context, field graphql.Col
 		ec.fieldContext_Query_events,
 		func(ctx context.Context) (any, error) {
 			fc := graphql.GetFieldContext(ctx)
-			return ec.Resolvers.Query().Events(ctx, fc.Args["subject"].(string), fc.Args["from"].(time.Time), fc.Args["to"].(time.Time), fc.Args["filter"].(*model.EventFilter))
+			return ec.Resolvers.Query().Events(ctx, fc.Args["subject"].(string), fc.Args["from"].(time.Time), fc.Args["to"].(time.Time), fc.Args["filter"].(*model.EventFilter), fc.Args["limit"].(*int))
 		},
 		func(ctx context.Context, next graphql.Resolver) graphql.Resolver {
 			directive0 := next

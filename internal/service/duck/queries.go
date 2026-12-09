@@ -32,6 +32,17 @@ type Queries struct {
 	// signals_latest (long-established), events_latest is a NEW table, so this guard
 	// prevents a rollout-ordering error before it exists.
 	eventsRollupReady atomic.Bool
+	// sourceFilterLookback floors the source-filtered latest/summary fallbacks
+	// (scale review R3 #9). A filter{source} bypasses the signals_latest rollup —
+	// the rollup folds sources by construction (SR-5) — and previously fell back
+	// to an ENTIRE-history deduped base scan, so the cheapest, most-polled
+	// metadata endpoints (latest, availableSignals, dataSummary) became a
+	// client-triggered full scan just by adding the filter. The floor bounds
+	// that scan to [now-lookback, ∞): source-filtered METADATA reflects the
+	// lookback window, which answers "what does this connection provide" for
+	// any active vehicle; full-history reads remain available through the
+	// explicitly-windowed signal/event range queries. 0 disables the floor.
+	sourceFilterLookback time.Duration
 
 	// kvStore/kvMode/kvLog wire the NATS KV signals-latest cache into
 	// GetLatestSignals (WithLatestKV; kv_latest.go). nil/off = DuckLake only.
@@ -62,10 +73,31 @@ type Queries struct {
 	wmAt         time.Time
 }
 
+// DefaultSourceFilterLookback bounds source-filtered latest/summary fallbacks
+// to the trailing 90 days unless configured otherwise (see the field doc).
+const DefaultSourceFilterLookback = 90 * 24 * time.Hour
+
 // NewLakeQueries creates a query layer that reads the DuckLake catalog tables
 // (lake.signals / lake.events) attached on svc.
 func NewLakeQueries(svc *Service) *Queries {
-	return &Queries{svc: svc}
+	return &Queries{svc: svc, sourceFilterLookback: DefaultSourceFilterLookback}
+}
+
+// WithSourceFilterLookback overrides the source-filtered fallback floor;
+// 0 disables it (full-history scans, the pre-R3#9 behavior).
+func (q *Queries) WithSourceFilterLookback(d time.Duration) *Queries {
+	q.sourceFilterLookback = d
+	return q
+}
+
+// sourceLookbackCond renders the fallback floor as a WHERE conjunct
+// ("" when disabled). Inlined as a literal (tsMicroLiteral) so the planner
+// prunes day-partitions with it.
+func (q *Queries) sourceLookbackCond() string {
+	if q.sourceFilterLookback <= 0 {
+		return ""
+	}
+	return "timestamp >= " + tsMicroLiteral(time.Now().UTC().Add(-q.sourceFilterLookback))
 }
 
 // eventsRollupAvailable reports whether lake.events_latest exists, caching a
@@ -118,6 +150,15 @@ func tsMicroLiteral(t time.Time) string {
 // for max() over empty sets. The repository layer treats the Unix
 // epoch as "no data".
 const epochLiteral = "make_timestamp(0)"
+
+// andCond renders cond as a trailing " AND cond" conjunct, or "" when empty —
+// for appending optional predicates to an existing WHERE.
+func andCond(cond string) string {
+	if cond == "" {
+		return ""
+	}
+	return " AND " + cond
+}
 
 // placeholders renders n comma-separated '?' bind markers.
 func placeholders(n int) string {

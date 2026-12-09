@@ -50,7 +50,7 @@ func TestGetEvents(t *testing.T) {
 	q := setupEventFixtures(t)
 	from, to := d1(t, "00:00:00"), mkts(t, "2026-06-03T00:00:00Z")
 
-	events, err := q.GetEvents(context.Background(), testSubject1, from, to, nil)
+	events, err := q.GetEvents(context.Background(), testSubject1, from, to, nil, 0)
 	require.NoError(t, err)
 	require.Equal(t, []string{evNoTags, evHarshBrake, evTripEnd, evHarshBrake, evTripStart}, eventNames(events),
 		"events must be newest-first and exclude other subjects")
@@ -68,13 +68,13 @@ func TestGetEvents(t *testing.T) {
 	assert.Empty(t, events[0].Tags, "empty tag lists must round-trip as empty")
 
 	t.Run("time range bounds", func(t *testing.T) {
-		events, err := q.GetEvents(context.Background(), testSubject1, d1(t, "11:00:00"), d2(t, "09:00:00"), nil)
+		events, err := q.GetEvents(context.Background(), testSubject1, d1(t, "11:00:00"), d2(t, "09:00:00"), nil, 0)
 		require.NoError(t, err)
 		assert.Equal(t, []string{evTripEnd, evHarshBrake}, eventNames(events), "from inclusive, to exclusive")
 	})
 
 	t.Run("missing day partitions", func(t *testing.T) {
-		events, err := q.GetEvents(context.Background(), testSubject1, mkts(t, "2026-06-03T00:00:00Z"), mkts(t, "2026-06-05T00:00:00Z"), nil)
+		events, err := q.GetEvents(context.Background(), testSubject1, mkts(t, "2026-06-03T00:00:00Z"), mkts(t, "2026-06-05T00:00:00Z"), nil, 0)
 		require.NoError(t, err)
 		assert.Empty(t, events)
 	})
@@ -85,7 +85,7 @@ func TestGetEventsTagFilters(t *testing.T) {
 	from, to := d1(t, "00:00:00"), mkts(t, "2026-06-03T00:00:00Z")
 	get := func(t *testing.T, filter *model.EventFilter) []string {
 		t.Helper()
-		events, err := q.GetEvents(context.Background(), testSubject1, from, to, filter)
+		events, err := q.GetEvents(context.Background(), testSubject1, from, to, filter, 0)
 		require.NoError(t, err)
 		return eventNames(events)
 	}
@@ -116,7 +116,7 @@ func TestGetEventsNameAndSourceFilters(t *testing.T) {
 	from, to := d1(t, "00:00:00"), mkts(t, "2026-06-03T00:00:00Z")
 	get := func(t *testing.T, filter *model.EventFilter) []string {
 		t.Helper()
-		events, err := q.GetEvents(context.Background(), testSubject1, from, to, filter)
+		events, err := q.GetEvents(context.Background(), testSubject1, from, to, filter, 0)
 		require.NoError(t, err)
 		return eventNames(events)
 	}
@@ -210,7 +210,7 @@ func TestGetEventCountsForRanges(t *testing.T) {
 func TestGetEventSummaries(t *testing.T) {
 	q := setupEventFixtures(t)
 
-	summaries, err := q.GetEventSummaries(context.Background(), testSubject1)
+	summaries, err := q.GetEventSummaries(context.Background(), testSubject1, nil)
 	require.NoError(t, err)
 	require.Len(t, summaries, 4)
 
@@ -224,7 +224,7 @@ func TestGetEventSummaries(t *testing.T) {
 	assert.Equal(t, evTripStart, summaries[3].Name)
 
 	t.Run("unknown subject", func(t *testing.T) {
-		summaries, err := q.GetEventSummaries(context.Background(), "did:erc721:1:0x0:404")
+		summaries, err := q.GetEventSummaries(context.Background(), "did:erc721:1:0x0:404", nil)
 		require.NoError(t, err)
 		assert.Empty(t, summaries)
 	})
