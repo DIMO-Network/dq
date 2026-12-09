@@ -29,9 +29,10 @@ prometheusRule:
   # query-only pods that legitimately emit no materializer metrics.
   materializerEnabled: false
 networkPolicy:
-  # The gRPC fetch service (GRPC_PORT) has no request-level authz — it returns
-  # any subject's data. Enable this policy and set grpcAllowedFrom to the known
-  # callers so an in-cluster foothold cannot read the gRPC fetch path; the
+  # Every gRPC fetch RPC (GRPC_PORT) fails closed without a token claim that
+  # holds the subject (internal/fetch/rpc/authz.go). This policy is a second
+  # layer: set grpcAllowedFrom to the known callers so an in-cluster foothold
+  # cannot even reach the gRPC fetch path; the
   # authenticated HTTP (GraphQL) and metrics ports stay open. Disabled by
   # default because enabling it with an empty allowlist denies all gRPC callers
   # (outage); configure grpcAllowedFrom with your caller set before enabling.
@@ -72,15 +73,20 @@ env:
   # equal din's BLOB_ENCRYPTION_KEY or blob reads fail.
   LAKE_ENCRYPTION_ENABLED: 'false'
   # JWT auth (token-exchange) + identity-api for the cross-subject link check.
-  TOKEN_EXCHANGE_JWK_KEY_SET_URL: https://auth.dev.dimo.zone/keys
-  TOKEN_EXCHANGE_ISSUER_URL: https://auth.dev.dimo.zone
+  # dq accepts only dauth's /exchange tokens: the issuer is dauth's
+  # EXCHANGE_ISSUER and the keys are served beside it.
+  TOKEN_EXCHANGE_JWK_KEY_SET_URL: https://dauth.dev.dimo.zone/exchange/keys
+  TOKEN_EXCHANGE_ISSUER_URL: https://dauth.dev.dimo.zone/exchange
   IDENTITY_API_URL: https://identity-api.dev.dimo.zone/query
-  # The fetch gRPC port has no per-request authz. Leave false in dev (or set the
-  # NetworkPolicy); values-prod requires a JWT.
-  FETCH_GRPC_REQUIRE_JWT: 'false'
+  # Every fetch RPC fails closed without a token claim
+  # (internal/fetch/rpc/authz.go); this setting moves the refusal to the
+  # interceptor. Same as values-prod.
+  FETCH_GRPC_REQUIRE_JWT: 'true'
   # Control state for the grant era check (401 token_stale once a car is
-  # sold). REQUIRE_GRANT_ERA stays false until every live token carries an era.
-  DIRECTORY_URL: https://did.dev.dimo.zone
+  # sold), read in-cluster like dauth dev does, not through the public ingress.
+  # REQUIRE_GRANT_ERA stays false until dq_token_era_missing_total has not moved
+  # for longer than the longest token lifetime (2 hours).
+  DIRECTORY_URL: http://did-directory-dev:8080
   REQUIRE_GRANT_ERA: 'false'
   MATERIALIZER_ENABLED: 'false'
   MATERIALIZER_POLL_INTERVAL: 15s
