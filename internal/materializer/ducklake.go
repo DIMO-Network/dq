@@ -1,12 +1,14 @@
 package materializer
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -299,6 +301,13 @@ func (m *DuckLakeMaterializer) WithTempDir(dir string) *DuckLakeMaterializer {
 }
 
 func (m *DuckLakeMaterializer) ensureSchema(ctx context.Context) error {
+	// R3 #14: refuse to write into a catalog bucketed differently than this
+	// binary, before any DDL. A refused boot must leave the shared catalog
+	// exactly as it found it: no created table, no sort ALTER. The guard lives
+	// in meta, which does not depend on the lake tables.
+	if err := m.ensureLayoutGuard(ctx); err != nil {
+		return err
+	}
 	sigTmp, err := writeTempParquet(m.tempDir, writeSignalParquet, []SignalRow{})
 	if err != nil {
 		return err
@@ -391,11 +400,7 @@ func (m *DuckLakeMaterializer) ensureSchema(ctx context.Context) error {
 	}
 	// #4: migrate a pre-existing rollup that was created partitioned-but-unsorted to
 	// SORTED BY (subject). Crash-safe + idempotent (gated on the sort being absent).
-	if err := m.migrateLatestSort(ctx); err != nil {
-		return err
-	}
-	// R3 #14: refuse to write into a catalog bucketed differently than this binary.
-	return m.ensureLayoutGuard(ctx)
+	return m.migrateLatestSort(ctx)
 }
 
 // ensureLayoutGuard stamps the catalog with this binary's subject_bucket count
@@ -466,7 +471,9 @@ func (m *DuckLakeMaterializer) ensureLayoutGuard(ctx context.Context) error {
 // boot), so a normal reboot mints zero schema changes — the same discipline as declaring
 // layout only in a missing table's CREATE (setupStatements; re-ALTERing an active spec is the
 // schema-version-churn hazard that gating avoids). A rollup created by this binary already
-// carries the sort in its CREATE, so this only ever fires on a catalog older than #4.
+// carries the sort in its CREATE, but every catalog created before this release has
+// signals_latest and events_latest without it, dev and prod included, so this fires once,
+// on the first boot of this release, on every existing environment.
 // Existing data files re-sort lazily as the rollup rewrites/merges them; new writes are
 // sorted immediately. The ALTER is a layout change only: it runs over the same ATTACH as
 // every other statement, pinned by DUCKLAKE_VERSION and without AUTOMATIC_MIGRATION, so it
@@ -479,8 +486,9 @@ func (m *DuckLakeMaterializer) ensureLayoutGuard(ctx context.Context) error {
 // / recoverPoisonedSession → restart), but QUERY pods have no in-process recovery and heal
 // only via K8s liveness — so a brief read blip on signals_latest is possible during the
 // upgrade boot. It is one-time (the gate skips forever after), metadata-only (no data
-// rewrite), and best-effort (a failure stays unsorted, retried next boot). Prefer deploying
-// this materializer release during a low-traffic / low-maintenance window.
+// rewrite), and best-effort (a failure stays unsorted, retried next boot). Deploy this
+// materializer release in a low-traffic window with din's inline flush paused, and watch for
+// the "migrated rollup to SORTED BY (subject)" log and query-pod restarts.
 func (m *DuckLakeMaterializer) migrateLatestSort(ctx context.Context) error {
 	// Best-effort: SORTED BY is a read-pruning optimization, not a correctness invariant, so
 	// a transient catalog/metadata hiccup here must NOT block the single writer from booting
@@ -1264,6 +1272,7 @@ func (m *DuckLakeMaterializer) nextWindow(ctx context.Context, from, to int64, a
 			break // byte budget reached: window is full
 		}
 	}
+	dedupClampedBatch(win) // across the window's pages, before publish and day split
 	return win, c, nil
 }
 
@@ -1507,6 +1516,7 @@ func (m *DuckLakeMaterializer) BackfillTimeRange(ctx context.Context, dec eventD
 		return 0, nil
 	}
 	decoded := dec.decodeEvents(ctx, events)
+	dedupClampedBatch(decoded)
 	if err := m.backfillWrite(ctx, decoded); err != nil {
 		return 0, err
 	}
@@ -1526,7 +1536,7 @@ func (m *DuckLakeMaterializer) backfillWrite(ctx context.Context, dec *decodedBa
 	// Backfilled (arbitrarily-old) rows publish too: the fold discards anything
 	// older than the cache, and a backfill of a permanently-skipped range (#1a)
 	// may well carry a dormant subject's genuinely-latest reading.
-	settled := m.publishLatest(ctx, dec)
+	settled := m.publishLatest(ctx, dec, true) // backfillWrite always dedups
 	defer settled()
 	var cleanup []string
 	defer func() {
@@ -1568,27 +1578,29 @@ func (m *DuckLakeMaterializer) backfillWrite(ctx context.Context, dec *decodedBa
 			return fmt.Errorf("insert events: %w", err)
 		}
 	}
-	// CLAMPED rows go through the timestamp-unbounded anti-join — a backfill
-	// over PRE-CLAMP history re-decodes rows whose at-rest copies sit under
-	// raw garbage timestamps that the exact-timestamp probe cannot see
-	// (deploy-boundary contract; see antiJoinInsertClamped).
+	// CLAMPED rows go through the clamped anti-join, which also probes each
+	// row's raw timestamp — a backfill over PRE-CLAMP history re-decodes rows
+	// whose at-rest copies sit under raw garbage timestamps that the
+	// exact-timestamp probe cannot see (see antiJoinInsertClamped).
 	if len(dec.clampedSignals) > 0 {
-		tmp, err := writeTempParquet(m.tempDir, writeSignalParquet, dec.clampedSignals)
+		tmp, err := writeTempParquet(m.tempDir, writeClampedSignalParquet, dec.clampedSignals)
 		if err != nil {
 			return err
 		}
 		cleanup = append(cleanup, tmp)
-		if _, err := tx.ExecContext(ctx, antiJoinInsertClamped("lake.signals", tmp, false)); err != nil {
+		stmt := antiJoinInsertClamped("lake.signals", tmp, clampedSignalProbeTimes(dec.clampedSignals), false)
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("insert clamped signals: %w", err)
 		}
 	}
 	if len(dec.clampedEvents) > 0 {
-		tmp, err := writeTempParquet(m.tempDir, writeEventParquet, dec.clampedEvents)
+		tmp, err := writeTempParquet(m.tempDir, writeClampedEventParquet, dec.clampedEvents)
 		if err != nil {
 			return err
 		}
 		cleanup = append(cleanup, tmp)
-		if _, err := tx.ExecContext(ctx, antiJoinInsertClamped("lake.events", tmp, false)); err != nil {
+		stmt := antiJoinInsertClamped("lake.events", tmp, clampedEventProbeTimes(dec.clampedEvents), false)
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("insert clamped events: %w", err)
 		}
 	}
@@ -1806,7 +1818,7 @@ func scanRawEvent(rows *sql.Rows) (cloudevent.RawEvent, string, error) {
 // commit writes the decoded rows and advances the snapshot cursor in one
 // transaction: the inserts and the cursor move atomically.
 func (m *DuckLakeMaterializer) commit(ctx context.Context, dec *decodedBatch, from, to int64) error {
-	settled := m.publishLatest(ctx, dec)
+	settled := m.publishLatest(ctx, dec, !m.backfillMode)
 	defer settled()
 	var cleanup []string
 	defer func() {
@@ -1928,20 +1940,22 @@ func (m *DuckLakeMaterializer) insertDecodedSteady(ctx context.Context, tx *sql.
 		}
 	}
 	// CLAMPED rows (see decodedBatch.clampedSignals): the same base insert, but
-	// through the timestamp-unbounded anti-join so a pre-clamp at-rest copy of
-	// the same reading suppresses the duplicate. lake.signals_latest is not
-	// touched here, exactly as for the unclamped rows above (dq#55: the daily
-	// refresh is its only writer, and it recomputes from the base, so a
-	// suppressed insert can never be counted). Late-subject marking applies to
-	// clamped rows too: the clamp anchor is the stored envelope time, which a
-	// backlog or backfill can place before the daily watermark.
+	// through the clamped anti-join, which also probes each row's raw
+	// timestamp, so a pre-clamp at-rest copy of the same reading suppresses the
+	// duplicate. lake.signals_latest is not touched here, exactly as for the
+	// unclamped rows above (dq#55: the daily refresh is its only writer, and it
+	// recomputes from the base, so a suppressed insert can never be counted).
+	// Late-subject marking applies to clamped rows too: the clamp anchor is the
+	// stored envelope time, which a backlog or backfill can place before the
+	// daily watermark.
 	if len(dec.clampedSignals) > 0 {
-		tmp, err := writeTempParquet(m.tempDir, writeSignalParquet, dec.clampedSignals)
+		tmp, err := writeTempParquet(m.tempDir, writeClampedSignalParquet, dec.clampedSignals)
 		if err != nil {
 			return cleanup, err
 		}
 		cleanup = append(cleanup, tmp)
-		if _, err := tx.ExecContext(ctx, antiJoinInsertClamped("lake.signals", tmp, m.backfillMode)); err != nil {
+		stmt := antiJoinInsertClamped("lake.signals", tmp, clampedSignalProbeTimes(dec.clampedSignals), m.backfillMode)
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return cleanup, fmt.Errorf("insert clamped signals: %w", err)
 		}
 		if m.dailyActive() {
@@ -1953,12 +1967,13 @@ func (m *DuckLakeMaterializer) insertDecodedSteady(ctx context.Context, tx *sql.
 		}
 	}
 	if len(dec.clampedEvents) > 0 {
-		tmp, err := writeTempParquet(m.tempDir, writeEventParquet, dec.clampedEvents)
+		tmp, err := writeTempParquet(m.tempDir, writeClampedEventParquet, dec.clampedEvents)
 		if err != nil {
 			return cleanup, err
 		}
 		cleanup = append(cleanup, tmp)
-		if _, err := tx.ExecContext(ctx, antiJoinInsertClamped("lake.events", tmp, m.backfillMode)); err != nil {
+		stmt := antiJoinInsertClamped("lake.events", tmp, clampedEventProbeTimes(dec.clampedEvents), m.backfillMode)
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return cleanup, fmt.Errorf("insert clamped events: %w", err)
 		}
 	}
@@ -2018,7 +2033,7 @@ func (m *DuckLakeMaterializer) writeWindow(ctx context.Context, dec *decodedBatc
 		len(dec.clampedSignals) == 0 && len(dec.clampedEvents) == 0 {
 		return nil
 	}
-	settled := m.publishLatest(ctx, dec)
+	settled := m.publishLatest(ctx, dec, !m.backfillMode)
 	defer settled()
 	var cleanup []string
 	defer func() {
@@ -2340,6 +2355,8 @@ func (m *DuckLakeMaterializer) FlushRollup(ctx context.Context) error {
 		// The dirty set overflowed maxDirtySubjects (fleet-wide catch-up):
 		// rebuild everything, bucket-chunked and memory-bounded. Clear the
 		// flag only on success so a failed rebuild retries next flush.
+		m.log.Info().Int("max_dirty_subjects", m.maxDirtySubjects).
+			Msg("signal dirty set overflowed; rebuilding signals_latest from the full base (O(history))")
 		start := time.Now()
 		defer func() { rollupRefreshSeconds.Set(time.Since(start).Seconds()) }()
 		if err := m.RecomputeRollup(ctx); err != nil {
@@ -2505,6 +2522,12 @@ func eventRollupSelectSQL(whereClause string) string {
 // RecomputeEventRollup. Single-writer: called only on the decode-loop goroutine.
 func (m *DuckLakeMaterializer) FlushEventRollup(ctx context.Context) error {
 	if m.eventRollupFullRebuild {
+		// Set by a dirty-set overflow (markDirtyFromBatch) or by the
+		// first-create backfill (ensureSchema). The rebuild below is O(history)
+		// on the decode goroutine, and DQMaterializerRebuildLong points
+		// operators at this line to tell it from the other rebuilds.
+		m.log.Info().Int("max_dirty_subjects", m.maxDirtySubjects).
+			Msg("rebuilding events_latest from the full base (dirty-set overflow or first-create backfill; O(history))")
 		start := time.Now()
 		defer func() { eventRollupRefreshSeconds.Set(time.Since(start).Seconds()) }()
 		if err := m.RecomputeEventRollup(ctx); err != nil {
@@ -2649,30 +2672,193 @@ func antiJoinInsert(table, parquetPath string, tsMin, tsMax time.Time, skipDedup
 }
 
 // antiJoinInsertClamped is antiJoinInsert for CLAMPED rows (see
-// decodedBatch.clampedSignals): the dedup probe keys on
-// (subject_bucket, cloud_event_id, name) with NO timestamp condition. A
-// clamped row's at-rest duplicate can sit under EITHER the clamped timestamp
-// (post-clamp replay) OR its raw garbage timestamp (decoded before the clamp
-// shipped, or redelivered across the deploy) — an exact-timestamp probe
-// misses the latter and mints a permanent duplicate the timestamp-keyed read
-// dedup can never collapse. Dropping the timestamp from the key is safe ONLY
-// for clamped rows: post-clamp intra-event dedup (dedupClampedSignalRows)
-// guarantees one clamped row per (cloud_event_id, name), so the key is unique
-// within the batch; normal rows keep the exact probe because one cloudevent
-// legitimately carries the same name at multiple timestamps. The probe cannot
-// day-prune (no timestamp bound) — acceptable: the clamped population is the
-// broken-clock tail, orders of magnitude below the fleet hot path.
-func antiJoinInsertClamped(table, parquetPath string, skipDedup bool) string {
+// decodedBatch.clampedSignals), staged by writeClampedSignalParquet /
+// writeClampedEventParquet with a raw_ts column the INSERT does not select.
+//
+// A clamped row's at-rest duplicate can sit in exactly two places: at its
+// clamped timestamp (a post-clamp replay) or at its raw payload timestamp (a
+// copy decoded before the clamp shipped, found again by a redelivery across
+// the deploy or a BackfillTimeRange over pre-clamp history). The probe
+// matches those two instants and nothing else, so it never mistakes a valid
+// same-name reading of the same cloudevent (a device whose RTC synced
+// mid-buffer) for a duplicate.
+//
+// probeTimes are the batch's clamp anchors and raw timestamps. The probe is
+// bounded by a static OR of their UTC days ([day, day+1), consecutive days
+// merged), so DuckLake prunes it to those day-partitions, exactly as
+// antiJoinInsert's [tsMin, tsMax] bound does: garbage clocks cluster on a few
+// days (1970-01-01, 1980-01-06, 2000-01-01), and the anchors span the batch.
+// Without the bound the probe read every data file of the table on every
+// window carrying a clamped row (the M5 failure dedupProbeFloor documents).
+// skipDedup drops the guard, as in antiJoinInsert.
+func antiJoinInsertClamped(table, parquetPath string, probeTimes []time.Time, skipDedup bool) string {
 	if skipDedup {
-		return fmt.Sprintf("INSERT INTO %s SELECT * FROM read_parquet(%s)", table, sqlLit(parquetPath))
+		return fmt.Sprintf("INSERT INTO %s SELECT * EXCLUDE (raw_ts) FROM read_parquet(%s)", table, sqlLit(parquetPath))
 	}
 	return fmt.Sprintf(
-		"INSERT INTO %[1]s SELECT * FROM read_parquet(%[2]s) AS src "+
+		"INSERT INTO %[1]s SELECT * EXCLUDE (raw_ts) FROM read_parquet(%[2]s) AS src "+
 			"WHERE NOT EXISTS (SELECT 1 FROM %[1]s AS t "+
 			"WHERE t.subject_bucket = src.subject_bucket "+
+			"AND (%[3]s) "+
 			"AND t.cloud_event_id = src.cloud_event_id "+
-			"AND t.name = src.name)",
-		table, sqlLit(parquetPath))
+			"AND t.name = src.name "+
+			`AND (t."timestamp" = src."timestamp" OR t."timestamp" = src.raw_ts))`,
+		table, sqlLit(parquetPath), dayRangesPredicate(`t."timestamp"`, probeTimes))
+}
+
+// dayRangesPredicate is a static SQL predicate true for col inside any UTC day
+// of times: an OR of [day, day+1) ranges, consecutive days merged. Times
+// outside years 1-9999 are skipped (no literal can name them). An empty set
+// yields FALSE, which matches nothing.
+func dayRangesPredicate(col string, times []time.Time) string {
+	days := make([]time.Time, 0, len(times))
+	for _, ts := range times {
+		if y := ts.UTC().Year(); y < 1 || y > 9999 {
+			continue
+		}
+		days = append(days, ts.UTC().Truncate(24*time.Hour))
+	}
+	if len(days) == 0 {
+		return "FALSE"
+	}
+	slices.SortFunc(days, func(a, b time.Time) int { return a.Compare(b) })
+	var b strings.Builder
+	lo, hi := days[0], days[0].Add(24*time.Hour)
+	flush := func() {
+		if b.Len() > 0 {
+			b.WriteString(" OR ")
+		}
+		fmt.Fprintf(&b, "(%[1]s >= %[2]s AND %[1]s < %[3]s)", col, sqlTimestampLit(lo), sqlTimestampLit(hi))
+	}
+	for _, d := range days[1:] {
+		if d.After(hi) {
+			flush()
+			lo = d
+		}
+		hi = d.Add(24 * time.Hour)
+	}
+	flush()
+	return b.String()
+}
+
+// clampedSignalProbeTimes is the set antiJoinInsertClamped bounds its probe
+// by: every row's clamp anchor and raw timestamp.
+func clampedSignalProbeTimes(rows []SignalRow) []time.Time {
+	out := make([]time.Time, 0, 2*len(rows))
+	for i := range rows {
+		out = append(out, rows[i].Timestamp, rawOrAnchor(rows[i].RawTimestamp, rows[i].Timestamp))
+	}
+	return out
+}
+
+// clampedEventProbeTimes is clampedSignalProbeTimes for events.
+func clampedEventProbeTimes(rows []EventRow) []time.Time {
+	out := make([]time.Time, 0, 2*len(rows))
+	for i := range rows {
+		out = append(out, rows[i].Timestamp, rawOrAnchor(rows[i].RawTimestamp, rows[i].Timestamp))
+	}
+	return out
+}
+
+// preClampCopiesQuery selects the key (subject_bucket, cloud_event_id, name,
+// raw_ts) of every staged clamped row whose pre-clamp copy is at rest in
+// table: same key, stored at the raw timestamp. Bounded by the raw
+// timestamps' days, like antiJoinInsertClamped.
+func preClampCopiesQuery(table, parquetPath string, rawTimes []time.Time) string {
+	return fmt.Sprintf(
+		"SELECT src.subject_bucket, src.cloud_event_id, src.name, src.raw_ts FROM read_parquet(%[2]s) AS src "+
+			"WHERE EXISTS (SELECT 1 FROM %[1]s AS t "+
+			"WHERE t.subject_bucket = src.subject_bucket "+
+			"AND (%[3]s) "+
+			"AND t.cloud_event_id = src.cloud_event_id "+
+			"AND t.name = src.name "+
+			`AND t."timestamp" = src.raw_ts)`,
+		table, sqlLit(parquetPath), dayRangesPredicate(`t."timestamp"`, rawTimes))
+}
+
+// clampKey identifies one reading of one cloudevent across its clamped
+// copies: the probe's correlation columns plus the raw payload timestamp.
+type clampKey struct {
+	bucket       int32
+	cloudEventID string
+	name         string
+	rawMicros    int64
+}
+
+func clampKeyOfSignal(r *SignalRow) clampKey {
+	return clampKey{r.SubjectBucket, r.CloudEventID, r.Name, rawOrAnchor(r.RawTimestamp, r.Timestamp).UnixMicro()}
+}
+
+func clampKeyOfEvent(r *EventRow) clampKey {
+	return clampKey{r.SubjectBucket, r.CloudEventID, r.Name, rawOrAnchor(r.RawTimestamp, r.Timestamp).UnixMicro()}
+}
+
+// dedupClampedBatch keeps one clamped row per clampKey across the whole batch
+// (scale review #79, Minor 2). din clamps the STORED time of a cloudevent
+// whose header time is outside its window to its own write clock (din
+// internal/lake/row.go partitionSafeTime, one now() per appended bundle), so a
+// cloudevent din writes twice, such as a redelivery after a lost ack or a
+// device resend past the JetStream duplicate window, lands in raw_events twice
+// with different stored times. decodeEvents keeps both (its key includes the
+// stored time), each clamps the garbage reading to its own anchor, and the
+// anti-join cannot collapse them: neither is at rest yet. The earliest anchor
+// wins, then the remaining columns decide, so the choice does not depend on
+// read order. Run on a whole window before it is published or split by day.
+func dedupClampedBatch(dec *decodedBatch) {
+	dec.clampedSignals = dedupClampedCopies(dec.clampedSignals, clampKeyOfSignal, compareClampedSignals)
+	dec.clampedEvents = dedupClampedCopies(dec.clampedEvents, clampKeyOfEvent, compareClampedEvents)
+}
+
+func dedupClampedCopies[T any](rows []T, key func(*T) clampKey, compare func(a, b *T) int) []T {
+	if len(rows) < 2 {
+		return rows
+	}
+	best := make(map[clampKey]int, len(rows))
+	for i := range rows {
+		k := key(&rows[i])
+		if j, ok := best[k]; !ok || compare(&rows[i], &rows[j]) < 0 {
+			best[k] = i
+		}
+	}
+	if len(best) == len(rows) {
+		return rows
+	}
+	out := make([]T, 0, len(best))
+	for i := range rows {
+		if best[key(&rows[i])] == i {
+			out = append(out, rows[i])
+		}
+	}
+	return out
+}
+
+func compareClampedSignals(a, b *SignalRow) int {
+	return cmp.Or(
+		a.Timestamp.Compare(b.Timestamp),
+		cmp.Compare(a.Subject, b.Subject),
+		cmp.Compare(a.Source, b.Source),
+		cmp.Compare(a.Producer, b.Producer),
+		cmp.Compare(a.ValueNumber, b.ValueNumber),
+		cmp.Compare(a.ValueString, b.ValueString),
+		cmp.Compare(a.LocLat, b.LocLat),
+		cmp.Compare(a.LocLon, b.LocLon),
+		cmp.Compare(a.LocHDOP, b.LocHDOP),
+		cmp.Compare(a.LocHeading, b.LocHeading),
+	)
+}
+
+func compareClampedEvents(a, b *EventRow) int {
+	return cmp.Or(
+		a.Timestamp.Compare(b.Timestamp),
+		cmp.Compare(a.Subject, b.Subject),
+		cmp.Compare(a.Source, b.Source),
+		cmp.Compare(a.Producer, b.Producer),
+		cmp.Compare(a.Type, b.Type),
+		cmp.Compare(a.DataVersion, b.DataVersion),
+		cmp.Compare(a.DurationNs, b.DurationNs),
+		cmp.Compare(a.Metadata, b.Metadata),
+		slices.Compare(a.Tags, b.Tags),
+	)
 }
 
 // sqlTimestampLit renders t as a DuckDB TIMESTAMPTZ literal in UTC, for inlining

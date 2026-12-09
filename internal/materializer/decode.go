@@ -204,15 +204,23 @@ func dedupClampedEventRows(rows []EventRow) []EventRow {
 // signalRowFromVSS flattens a vss.Signal into the decoded parquet schema.
 // Header fields come from the raw event envelope, matching how dis persists
 // decoded signals. The second return reports whether the
-// partition clamp moved the timestamp (see partitionSafeTimestamp) — clamped
-// rows take the timestamp-unbounded dedup path (R3 review: the exact-ts
-// anti-join cannot see a pre-clamp at-rest copy of the same reading).
+// partition clamp moved the timestamp (see partitionSafeTimestamp). A clamped
+// row carries its raw payload timestamp in RawTimestamp and takes the clamped
+// anti-join (antiJoinInsertClamped), which also probes that raw timestamp: the
+// exact-ts anti-join cannot see a pre-clamp at-rest copy of the same reading.
 func signalRowFromVSS(rawEvent *cloudevent.RawEvent, sig *vss.Signal) (SignalRow, bool) {
 	cloudEventID := sig.Data.CloudEventID
 	if cloudEventID == "" {
 		cloudEventID = rawEvent.ID
 	}
 	safeTS := partitionSafeTimestamp(sig.Data.Timestamp, rawEvent.Time)
+	clamped := !safeTS.Equal(sig.Data.Timestamp)
+	var raw time.Time
+	if clamped {
+		// Exactly the value a pre-clamp binary stored as the row's timestamp,
+		// so the clamped probe can find that at-rest copy.
+		raw = sig.Data.Timestamp.UTC().Truncate(time.Microsecond)
+	}
 	return SignalRow{
 		Subject:       rawEvent.Subject,
 		SubjectBucket: int32(duck.HashBucket(rawEvent.Subject)),
@@ -229,7 +237,8 @@ func signalRowFromVSS(rawEvent *cloudevent.RawEvent, sig *vss.Signal) (SignalRow
 		LocLon:       sig.Data.ValueLocation.Longitude,
 		LocHDOP:      sig.Data.ValueLocation.HDOP,
 		LocHeading:   sig.Data.ValueLocation.Heading,
-	}, !safeTS.Equal(sig.Data.Timestamp)
+		RawTimestamp: raw,
+	}, clamped
 }
 
 // eventRowFromVSS flattens a vss.Event into the decoded parquet schema with
@@ -245,6 +254,11 @@ func eventRowFromVSS(rawEvent *cloudevent.RawEvent, ev *vss.Event) (EventRow, bo
 		tags = []string{}
 	}
 	safeTS := partitionSafeTimestamp(ev.Data.Timestamp, rawEvent.Time)
+	clamped := !safeTS.Equal(ev.Data.Timestamp)
+	var raw time.Time
+	if clamped {
+		raw = ev.Data.Timestamp.UTC().Truncate(time.Microsecond) // as signalRowFromVSS
+	}
 	return EventRow{
 		Subject:       rawEvent.Subject,
 		SubjectBucket: int32(duck.HashBucket(rawEvent.Subject)),
@@ -255,11 +269,12 @@ func eventRowFromVSS(rawEvent *cloudevent.RawEvent, ev *vss.Event) (EventRow, bo
 		DataVersion:   cmp.Or(ev.DataVersion, rawEvent.DataVersion),
 		Name:          ev.Data.Name,
 		// Same clamp as signalRowFromVSS — see partitionSafeTimestamp.
-		Timestamp:  safeTS.UTC().Truncate(time.Microsecond),
-		DurationNs: ev.Data.DurationNs,
-		Metadata:   ev.Data.Metadata,
-		Tags:       tags,
-	}, !safeTS.Equal(ev.Data.Timestamp)
+		Timestamp:    safeTS.UTC().Truncate(time.Microsecond),
+		DurationNs:   ev.Data.DurationNs,
+		Metadata:     ev.Data.Metadata,
+		Tags:         tags,
+		RawTimestamp: raw,
+	}, clamped
 }
 
 // asConversionError extracts a model-garage ConversionError carrying

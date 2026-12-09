@@ -444,15 +444,16 @@ type decodedBatch struct {
 	signals []SignalRow
 	events  []EventRow
 	// clampedSignals/clampedEvents carry rows whose payload timestamp the
-	// partition clamp moved to the envelope time (partitionSafeTimestamp).
-	// They are written through a timestamp-UNBOUNDED anti-join keyed on
-	// (subject_bucket, cloud_event_id, name): the exact-timestamp probe the
-	// normal rows use cannot see a pre-clamp at-rest copy of the same reading
-	// (stored under its raw garbage timestamp), so a redelivery across the
-	// clamp deploy — or a BackfillTimeRange over pre-clamp history — would
-	// mint a permanent duplicate the read-path QUALIFY (timestamp-keyed) can
-	// never collapse. Kept separate so the tiny broken-clock population pays
-	// the wider probe and the fleet-wide hot path keeps its day-pruned one.
+	// partition clamp moved to the envelope time (partitionSafeTimestamp),
+	// each with its raw payload timestamp (RawTimestamp). They are written
+	// through antiJoinInsertClamped, which probes both the clamped and the raw
+	// timestamp: the exact-timestamp probe the normal rows use cannot see a
+	// pre-clamp at-rest copy of the same reading (stored under its raw garbage
+	// timestamp), so a redelivery across the clamp deploy, or a
+	// BackfillTimeRange over pre-clamp history, would mint a permanent
+	// duplicate the read-path QUALIFY (timestamp-keyed) can never collapse.
+	// Kept separate so only the tiny broken-clock population pays the second
+	// probe term, and so a window can dedup its copies (dedupClampedBatch).
 	clampedSignals []SignalRow
 	clampedEvents  []EventRow
 

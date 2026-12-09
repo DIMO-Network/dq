@@ -33,7 +33,7 @@ func TestPublishLatestIncludesClampedSignals(t *testing.T) {
 		signals:        []SignalRow{{Subject: "did:1", Name: "speed", Timestamp: ts, CloudEventID: "a"}},
 		clampedSignals: []SignalRow{{Subject: "did:1", Name: "odometer", Timestamp: ts, CloudEventID: "b"}},
 	}
-	m.publishLatest(context.Background(), dec)()
+	m.publishLatest(context.Background(), dec, false)()
 	require.Len(t, pub.published, 1, "one publish per batch")
 	names := []string{}
 	for _, r := range pub.published[0] {
@@ -44,13 +44,13 @@ func TestPublishLatestIncludesClampedSignals(t *testing.T) {
 
 	// A batch of only clamped rows still publishes (and settles).
 	onlyClamped := &decodedBatch{clampedSignals: dec.clampedSignals}
-	m.publishLatest(context.Background(), onlyClamped)()
+	m.publishLatest(context.Background(), onlyClamped, false)()
 	require.Len(t, pub.published, 2)
 	assert.Len(t, pub.published[1], 1)
 	assert.Equal(t, 2, pub.settled)
 
 	// Nothing to publish: no publish, no settle.
-	m.publishLatest(context.Background(), &decodedBatch{})()
+	m.publishLatest(context.Background(), &decodedBatch{}, false)()
 	assert.Len(t, pub.published, 2)
 	assert.Equal(t, 2, pub.settled)
 }
