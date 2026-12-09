@@ -6,9 +6,11 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -201,9 +203,36 @@ func (r *lakeRows) observeProfile() {
 		// (cancelled, failed). Not worth a log per occurrence.
 		return
 	}
-	if files, ok := parseProfileFilesRead(raw); ok {
+	files, ok, tree := parseProfileFilesRead(raw)
+	if ok {
 		lakeFilesRead.WithLabelValues(r.op).Observe(float64(files))
+		return
 	}
+	// A recognized tree with no file count is an ordinary plan without a DuckLake
+	// scan. No tree at all means DuckDB changed the profiling layout (as 2.0 did)
+	// or wrote something that isn't JSON. Then dq_lake_files_read stops getting
+	// observations, which looks exactly like profiling being off. Say so, once:
+	// every profiled read would repeat it.
+	if !tree && r.svc.profileUnrecognized.CompareAndSwap(false, true) {
+		zlog.Warn().Str("op", r.op).Strs("top_level_keys", profileTopLevelKeys(raw)).
+			Msg("DuckDB profiling output has no recognizable operator tree; dq_lake_files_read is not being observed (logged once per process)")
+	}
+}
+
+// profileTopLevelKeys names the root keys of a profiling JSON for the
+// unrecognized-layout warning: they show where the tree moved to. Only the keys,
+// never values, because the plan carries the query's filter literals (subject
+// DIDs among them). Nil when the output is not a JSON object.
+func profileTopLevelKeys(raw []byte) []string {
+	var root map[string]json.RawMessage
+	if json.Unmarshal(raw, &root) != nil {
+		return nil
+	}
+	keys := slices.Sorted(maps.Keys(root))
+	if len(keys) > 20 {
+		keys = keys[:20]
+	}
+	return keys
 }
 
 // filesReadRE extracts DuckLake's file count from a scan operator's extra_info,
@@ -211,21 +240,31 @@ func (r *lakeRows) observeProfile() {
 // metric. A miss simply suppresses dq_lake_files_read for that read.
 var filesReadRE = regexp.MustCompile(`Total Files Read.{0,4}?\s*([0-9]+)`)
 
-// profileNode is the subset of DuckDB's profiling JSON the probe reads.
+// profileNode is the subset of DuckDB's profiling JSON the probe reads. Before
+// DuckDB 2.0 the operator tree hung off the root's children; 2.0 groups metrics at
+// the top level and puts the tree under an "operator" array instead, so the walk
+// follows both.
 type profileNode struct {
 	ExtraInfo json.RawMessage `json:"extra_info"`
 	Children  []profileNode   `json:"children"`
+	Operator  []profileNode   `json:"operator"`
 }
 
 // parseProfileFilesRead walks the profiling tree and returns the LARGEST file
 // count any scan operator reported. Max rather than sum: a plan with several
 // scans reports each, and the widest one characterises the read — summing would
 // inflate a self-join into looking like twice the S3 traffic it caused.
-func parseProfileFilesRead(raw []byte) (files int64, ok bool) {
+//
+// tree reports whether raw held an operator tree in a layout the walk knows: a
+// JSON object whose root has at least one node under "operator" (2.0) or
+// "children" (pre-2.0). False means the parser no longer understands DuckDB's
+// output, rather than that the plan had no DuckLake scan.
+func parseProfileFilesRead(raw []byte) (files int64, ok, tree bool) {
 	var root profileNode
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return 0, false
+		return 0, false, false
 	}
+	tree = len(root.Operator) > 0 || len(root.Children) > 0
 	var walk func(profileNode)
 	walk = func(n profileNode) {
 		if m := filesReadRE.FindSubmatch(n.ExtraInfo); m != nil {
@@ -233,12 +272,15 @@ func parseProfileFilesRead(raw []byte) (files int64, ok bool) {
 				files, ok = v, true
 			}
 		}
+		for _, c := range n.Operator {
+			walk(c)
+		}
 		for _, c := range n.Children {
 			walk(c)
 		}
 	}
 	walk(root)
-	return files, ok
+	return files, ok, tree
 }
 
 // profileDisabledTotal counts processes that turned profiling off after it
@@ -304,11 +346,13 @@ func (s *Service) queryUnprofiled(ctx context.Context, op, stmt string, start ti
 	return &lakeRows{Rows: rows, op: op, stmt: stmt, start: start, svc: s}, nil
 }
 
-// customProfilingSettings names the profiling fields the probe reports. Explicit
-// because DuckDB's defaults omit EXTRA_INFO, which is the one parseProfileFilesRead
-// reads the file count out of.
-const customProfilingSettings = `PRAGMA custom_profiling_settings = ` +
-	`'{"EXTRA_INFO":"true","OPERATOR_NAME":"true","OPERATOR_TIMING":"true"}'`
+// trackedMetrics names the profiling metrics the probe reports. DuckDB 2.0
+// collects every metric by default (planner and optimizer timings included);
+// restricting it to the operator fields keeps a profiled read close to the cost of
+// an unprofiled one. operator.extra_info is the one parseProfileFilesRead reads the
+// file count out of. (Replaces the pre-2.0 PRAGMA custom_profiling_settings, which
+// DuckDB 2.0 removed.)
+const trackedMetrics = `SET tracked_metrics = ['operator.extra_info', 'operator.type', 'operator.timing']`
 
 // armedConn checks out a connection with profiling armed and its output pinned to
 // a fresh scratch path, and returns that path. On any error it leaves nothing
@@ -336,7 +380,9 @@ func (s *Service) armedConn(ctx context.Context) (*sql.Conn, string, error) {
 	// 'json' (not 'no_output'): the probe reads the tree back as a FILE over SQL,
 	// deliberately avoiding duckdb-go's GetProfilingInfo, whose unchecked type
 	// assertion panics on dq's wrapped connections.
-	if _, err := conn.ExecContext(ctx, "PRAGMA enable_profiling = 'json'"); err != nil {
+	// SET, not `PRAGMA enable_profiling = …`: DuckDB 2.0 deprecates the PRAGMA
+	// assignment form and logs a warning for every use.
+	if _, err := conn.ExecContext(ctx, "SET enable_profiling = 'json'"); err != nil {
 		_ = conn.Close()
 		return nil, "", fmt.Errorf("arming profiling: %w", err)
 	}
@@ -348,11 +394,11 @@ func (s *Service) armedConn(ctx context.Context) (*sql.Conn, string, error) {
 		s.releaseArmed(conn)
 		return nil, "", fmt.Errorf("pinning profiling_output: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, customProfilingSettings); err != nil {
-		// No EXTRA_INFO means no file count to parse. The connection is armed AND
-		// pinned, so the read is still safe to serve — just possibly without
-		// dq_lake_files_read.
-		zlog.Warn().Err(err).Msg("could not set custom_profiling_settings; dq_lake_files_read may be absent for this read")
+	if _, err := conn.ExecContext(ctx, trackedMetrics); err != nil {
+		// DuckDB then collects every metric, extra_info included, so the file
+		// count still parses; the read just profiles more than it needs to. The
+		// connection is armed AND pinned, so it is safe to serve either way.
+		zlog.Warn().Err(err).Msg("could not set tracked_metrics; this read profiles every metric")
 	}
 	return conn, path, nil
 }

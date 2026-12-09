@@ -16,6 +16,11 @@ MAX_CONCURRENT_REQUESTS: 0
 # a local catalog-file path for single-node dev.
 DUCKLAKE_CATALOG_DSN: ""
 DUCKLAKE_DATA_PATH: ""
+# Catalog format version requested on ATTACH: "1.0" or "1.1" (boot fails on
+# anything else; empty means "1.0"). Keep "1.0" while din on DuckDB 1.5 shares the
+# catalog. This protects a Postgres catalog only: a local catalog FILE that dq on
+# DuckDB 2.0 has written to is no longer usable by DuckDB 1.5 (see README).
+DUCKLAKE_VERSION: "1.0"
 # Read-only reader role: attach the catalog (+ an optional read replica)
 # read-only. Leave false + empty on the materializer/writer.
 DUCKLAKE_READ_ONLY: false

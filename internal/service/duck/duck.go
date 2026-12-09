@@ -32,6 +32,9 @@ type Service struct {
 	// profileBroken latches once DuckDB profiling panics, so the pinned-connection
 	// path is abandoned for the life of the process. See lakeRows.observeProfile.
 	profileBroken atomic.Bool
+	// profileUnrecognized latches the first profile with no operator tree the
+	// parser recognizes, so that warning logs once. See lakeRows.observeProfile.
+	profileUnrecognized atomic.Bool
 }
 
 // NewService opens an in-memory DuckDB database and applies the bootstrap
@@ -235,6 +238,31 @@ func bootstrapQueries(cfg Config) []string {
 	return queries
 }
 
+// DefaultDuckLakeVersion is the DuckLake catalog format version dq attaches
+// with when DUCKLAKE_VERSION is unset.
+//
+// DuckDB 2.0's ducklake extension reads and writes 1.0 catalogs unchanged and
+// never migrates one unless asked (AUTOMATIC_MIGRATION), but it CREATES new
+// catalogs at 1.1, which DuckDB 1.5 clients refuse to attach ("catalog version
+// is 1.1, but the extension requires version 1.0"). Pinning 1.0 keeps the shared
+// Postgres catalog, existing or freshly created (dev wipe, a new environment),
+// attachable by din and by any dq still on DuckDB 1.5 during a rollout.
+//
+// The pin protects Postgres catalogs only. A local file catalog keeps its
+// metadata in a .ducklake file, itself a DuckDB database, and DuckDB 2.0's
+// ducklake extension writes that file in 2.0's storage format. DuckDB 1.5 can't
+// open a .ducklake file 2.0 created or has checkpointed, and before that
+// checkpoint it opens the file but silently misses the changes 2.0 left in its
+// WAL. So a file catalog is one-way once a DuckDB 2.0 process has written to it,
+// whatever DUCKLAKE_VERSION says.
+//
+// The pin is also a guard after migration: attaching a 1.1 catalog while
+// requesting 1.0 fails at boot ("Cannot downgrade"), and requesting 1.1 on a 1.0
+// catalog fails unless migration is asked for. Moving to 1.1 is therefore a hard
+// cutover: migrate the catalog, then move din and dq (DUCKLAKE_VERSION=1.1) to it
+// in the same change. config.Settings.Validate accepts only "1.0" and "1.1".
+const DefaultDuckLakeVersion = "1.0"
+
 // attachDuckLakeSQL attaches the DuckLake catalog as schema "lake".
 // IF NOT EXISTS makes it idempotent across pooled connections. A reader role
 // (cfg.ReadOnly) attaches READ_ONLY so it can never write the shared catalog
@@ -244,6 +272,11 @@ func attachDuckLakeSQL(cfg Config) string {
 	if cfg.DataPath != "" {
 		opts = append(opts, "DATA_PATH "+sqlString(cfg.DataPath))
 	}
+	version := cfg.DuckLakeVersion
+	if version == "" {
+		version = DefaultDuckLakeVersion
+	}
+	opts = append(opts, "DUCKLAKE_VERSION "+sqlString(version))
 	if cfg.Encrypted && !cfg.ReadOnly {
 		// Only the writable (materializer) attach needs ENCRYPTED: it can't then
 		// create a plaintext catalog din rejects. Read-only query pods read an
@@ -253,9 +286,6 @@ func attachDuckLakeSQL(cfg Config) string {
 	}
 	if cfg.ReadOnly {
 		opts = append(opts, "READ_ONLY")
-	}
-	if len(opts) == 0 {
-		return fmt.Sprintf("ATTACH IF NOT EXISTS %s AS lake", sqlString(cfg.catalogURI()))
 	}
 	return fmt.Sprintf("ATTACH IF NOT EXISTS %s AS lake (%s)",
 		sqlString(cfg.catalogURI()), strings.Join(opts, ", "))
