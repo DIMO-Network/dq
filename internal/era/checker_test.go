@@ -275,6 +275,9 @@ func TestCacheLastsFiveSeconds(t *testing.T) {
 func TestMissingEraSkippedUnlessRequired(t *testing.T) {
 	now := t0
 
+	// The control state is read even without an era: it decides whether the
+	// car was deleted (delete_test.go). A live car's grants then take the
+	// legacy path.
 	t.Run("not required", func(t *testing.T) {
 		r := answers(ok(stateWith()))
 		c := newChecker(r, false, &now)
@@ -285,17 +288,29 @@ func TestMissingEraSkippedUnlessRequired(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Same(t, tok, got)
-		assert.Equal(t, 0, r.callCount())
+		assert.Equal(t, 1, r.callCount())
 		assert.Equal(t, before+1, testutil.ToFloat64(tokenEraMissingTotal))
 	})
 	t.Run("required", func(t *testing.T) {
 		r := answers(ok(stateWith()))
 		c := newChecker(r, true, &now)
+		before := testutil.ToFloat64(tokenEraMissingTotal)
 
 		_, err := c.Check(context.Background(), tokenFor(nil))
 
 		require.ErrorIs(t, err, ErrStale)
-		assert.Equal(t, 0, r.callCount())
+		assert.Equal(t, 1, r.callCount())
+		assert.Equal(t, before, testutil.ToFloat64(tokenEraMissingTotal))
+	})
+	t.Run("unknown to the directory", func(t *testing.T) {
+		r := answers(fail(fmt.Errorf("%w: x", client.ErrNotFound)))
+		c := newChecker(r, false, &now)
+		tok := tokenFor(nil)
+
+		got, err := c.Check(context.Background(), tok)
+
+		require.NoError(t, err)
+		assert.Same(t, tok, got)
 	})
 }
 

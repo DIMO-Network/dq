@@ -53,10 +53,12 @@ type Settings struct {
 	// left: 401 token_stale after a sale, a revoke-since or a tombstone. Each
 	// vehicle's state is cached for 5 seconds. Empty disables the check.
 	DirectoryURL string `yaml:"DIRECTORY_URL"`
-	// RequireGrantEra refuses (token_stale) a grant that carries no era.
-	// Default false while tokens minted before dauth stamped eras are still
-	// live; turn it on 2 hours after the last dauth replica that stamps eras
-	// ships, once dq_token_era_missing_total stays at zero.
+	// RequireGrantEra refuses (token_stale) a grant that carries no era, except
+	// a deleted car's history (internal/era, rules 1 and 3; counted in
+	// dq_token_closed_era_total). Default false while tokens minted before
+	// dauth stamped eras are still live; turn it on 2 hours after the last
+	// dauth replica that stamps eras ships, once dq_token_era_missing_total
+	// stays at zero.
 	RequireGrantEra bool `yaml:"REQUIRE_GRANT_ERA"`
 	// BlobBucket is the S3 bucket holding externalized cloudevent payloads (large
 	// blobs din writes); dq presigns/downloads from it. Same bucket as din's
