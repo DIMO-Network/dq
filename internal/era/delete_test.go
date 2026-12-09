@@ -680,3 +680,79 @@ func TestDeleteRulesOnVectors(t *testing.T) {
 	assert.Nil(t, vectors["genesis-hard"].HardDeletedFrom)
 	assert.True(t, vectors["genesis-hard"].HardDeleted)
 }
+
+// TestTombstoneIsFinal: a read that found the car hard-deleted, then a later
+// read of a live car (a lagging mirror, a restored store), then an outage.
+// The tombstone still decides.
+func TestTombstoneIsFinal(t *testing.T) {
+	now := t0
+	r := answers(
+		ok(tombstoned(closedAt, true, sale)),
+		ok(stateWith(sale)),
+		fail(errors.New("connection refused")),
+	)
+	c := newChecker(r, false, &now)
+	legacy := issued(withLive(tokenFor(nil, window(at(sale.Add(-time.Hour)), nil))), sale.Add(-time.Hour))
+	_, err := c.Check(context.Background(), legacy)
+	require.NoError(t, err)
+
+	now = t0.Add(CacheTTL)
+	_, err = c.Check(context.Background(), legacy)
+	require.NoError(t, err, "the live read is served as read")
+	require.Equal(t, 2, r.callCount())
+
+	now = t0.Add(time.Hour)
+	got, err := c.Check(context.Background(), legacy)
+	require.NoError(t, err)
+	assert.NotSame(t, legacy, got, "not served whole")
+	require.Len(t, got.Grants, 1)
+	assert.Equal(t, tokenclaims.Windows{window(at(sale.Add(-time.Hour)), at(sale))}, got.Grants[0].Windows)
+
+	_, err = c.Check(context.Background(), tokenFor(era(1), window(at(sale), nil)))
+	require.ErrorIs(t, err, ErrStale, "the final era is refused")
+}
+
+// TestTombstoneIsFinalInCache: a live read does not replace a cached
+// tombstone either, whatever its time.
+func TestTombstoneIsFinalInCache(t *testing.T) {
+	now := t0
+	c := newChecker(answers(ok(tombstoned(closedAt, true, sale)), ok(stateWith(sale))), false, &now)
+	_, err := c.Check(context.Background(), tokenFor(era(0)))
+	require.ErrorIs(t, err, ErrStale)
+
+	// A bypass read finishing later finds the car live.
+	now = t0.Add(time.Second)
+	_, err = c.fetch(context.Background(), car)
+	require.NoError(t, err)
+
+	r, ok := c.cached(car, now)
+	require.True(t, ok)
+	assert.True(t, r.state.Deactivated)
+}
+
+// TestConfirmEqualTimeKeepsLaterEra: two checks sharing one reading may
+// compute the era in force on either side of a transfer's effectiveAt, and
+// whichever confirms last must not move the record back.
+func TestConfirmEqualTimeKeepsLaterEra(t *testing.T) {
+	st := stateWith(t0)
+	r := reading{state: st, fetchedAt: t0}
+	e := func(n uint64) *control.Era { return &control.Era{Number: n} }
+
+	for name, tc := range map[string]struct {
+		first, second *control.Era
+		want          confirmation
+	}{
+		"later era first":   {e(1), e(0), confirmation{era: 1, at: t0}},
+		"earlier era first": {e(0), e(1), confirmation{era: 1, at: t0}},
+		"none first":        {nil, e(1), confirmation{none: true, at: t0}},
+		"none second":       {e(1), nil, confirmation{none: true, at: t0}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := t0
+			c := newChecker(answers(ok(st)), false, &now)
+			c.confirm(car, r, tc.first, t0)
+			c.confirm(car, r, tc.second, t0)
+			assert.Equal(t, tc.want, c.confirmed[car])
+		})
+	}
+}

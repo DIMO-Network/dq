@@ -520,7 +520,9 @@ func (c *Checker) fetch(ctx context.Context, subject string) (reading, error) {
 	defer c.mu.Unlock()
 	// A bypass and a plain read of the same subject can finish out of order;
 	// keep the later one.
-	if cur, ok := c.cache[subject]; !ok || !cur.fetchedAt.After(fetchedAt) {
+	// A cached tombstone is final too: a later read of a live car does not
+	// replace it.
+	if cur, ok := c.cache[subject]; !ok || (!cur.fetchedAt.After(fetchedAt) && (!cur.state.Deactivated || state.Deactivated)) {
 		c.cache[subject] = r
 	}
 	sweep(c.cache, &c.nextCacheSweep, func(e reading) bool { return fetchedAt.Sub(e.fetchedAt) >= CacheTTL })
@@ -549,18 +551,41 @@ func (c *Checker) confirm(subject string, r reading, era *control.Era, now time.
 	at := r.fetchedAt
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if cur, ok := c.confirmed[subject]; ok && cur.at.After(at) {
-		return
-	}
 	cf := confirmation{none: era == nil, notHeld: r.notHeld, at: at}
 	if era != nil {
 		cf.era = era.Number
+	}
+	if cur, ok := c.confirmed[subject]; ok {
+		switch {
+		case cur.at.After(at):
+			return
+		case cur.closed != nil && !r.state.Deactivated:
+			// A tombstone is final: a later read of a live car, a lagging
+			// mirror or a restored store, does not undo it.
+			return
+		case cur.at.Equal(at) && !outranks(cf, cur):
+			// Two checks sharing one reading may compute the era in force
+			// on either side of a transfer's effectiveAt: keep the later.
+			return
+		}
 	}
 	if r.state.Deactivated {
 		cf.closed = r.state
 	}
 	c.confirmed[subject] = cf
 	sweep(c.confirmed, &c.nextConfirmedSweep, func(cf confirmation) bool { return now.Sub(cf.at) >= ConfirmedTTL })
+}
+
+// outranks reports whether a, from the same reading as b, is the later
+// finding: no era in force outranks any era, and a higher era a lower one.
+func outranks(a, b confirmation) bool {
+	switch {
+	case a.none != b.none:
+		return a.none
+	case a.none:
+		return false
+	}
+	return a.era > b.era
 }
 
 // sweep drops the entries of m that expired reports, but only once m has
