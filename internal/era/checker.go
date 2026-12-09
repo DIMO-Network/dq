@@ -246,12 +246,13 @@ func (c *Checker) verify(ctx context.Context, subject string, grantEra uint64, n
 		return c.unreadable(ctx, subject, grantEra, now, err)
 	}
 	e := c.observe(subject, r, now)
-	if e != nil && grantEra > e.Number && (r.cached || r.fetchedAt.Before(now)) {
+	if ((e != nil && grantEra > e.Number) || r.notHeld) && (r.cached || r.fetchedAt.Before(now)) {
 		// The host saw a newer era than this state holds, as for the
 		// buyer's first token after a sale: the state came from the cache,
 		// or from a read this check joined that began before it and may
 		// predate the transfer. Read once more, past the cache, before
-		// refusing it. A read this check began itself is not repeated.
+		// refusing it; a DID the directory did not hold may have appeared
+		// since. A read this check began itself is not repeated.
 		if r, err = c.read(ctx, subject, now, true); err != nil {
 			return c.unreadable(ctx, subject, grantEra, now, err)
 		}
@@ -302,6 +303,15 @@ func (c *Checker) verifyEraless(ctx context.Context, tok *tokenclaims.Token, sub
 		return c.unreadableEraless(ctx, tok, subject, now, err)
 	}
 	c.observe(subject, r, now)
+	if c.requireEra && !r.state.Deactivated && (r.cached || r.fetchedAt.Before(now)) && issuedSince(tok, r.fetchedAt) {
+		// Rule 4 would refuse this token, but it was issued after the
+		// reading, so it may be the host's answer for a car deleted since:
+		// read once more, past the cache, before refusing it.
+		if r, err = c.read(ctx, subject, now, true); err != nil {
+			return c.unreadableEraless(ctx, tok, subject, now, err)
+		}
+		c.observe(subject, r, now)
+	}
 	return c.eraless(tok, subject, r.state, now)
 }
 
@@ -437,6 +447,13 @@ func (c *Checker) unreadableEraless(ctx context.Context, tok *tokenclaims.Token,
 	case cf.closed != nil:
 		log.Time("readAt", cf.at).Bool("hard", cf.closed.HardDeleted).Msg("control state unreadable; the last read found the car deleted: applying the delete rules to it")
 		return c.eraless(tok, subject, cf.closed, now)
+	}
+	if c.requireEra && issuedSince(tok, cf.at) {
+		// Rule 4 would refuse the token, but it was issued after the last
+		// read, so it may be the host's answer for a car deleted since, which
+		// dq cannot know.
+		log.Time("readAt", cf.at).Msg("control state unreadable and the token is newer than the last read: refusing with control_unavailable")
+		return verdict{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	log.Time("readAt", cf.at).Bool("notHeld", cf.notHeld).Msg("control state unreadable; the last read found the car live or not held")
 	return c.eraless(tok, subject, &control.State{DID: subject}, now)

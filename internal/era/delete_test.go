@@ -544,7 +544,7 @@ func TestNotFoundCached(t *testing.T) {
 			require.ErrorIs(t, err, ErrStale)
 			require.ErrorIs(t, err, client.ErrNotFound)
 		}
-		assert.Equal(t, 1, r.callCount())
+		assert.Equal(t, 3, r.callCount(), "a cached 404 is read again for a grant with an era: the DID may have appeared")
 	})
 }
 
@@ -755,4 +755,93 @@ func TestConfirmEqualTimeKeepsLaterEra(t *testing.T) {
 			assert.Equal(t, tc.want, c.confirmed[car])
 		})
 	}
+}
+
+// TestEralessRereadsWhenIssuedAfterReading: under REQUIRE_GRANT_ERA, an
+// era-less token issued after a cached reading may be the host's answer for a
+// car deleted since, so the checker reads once past the cache before judging
+// it, as for an era grant ahead of the reading.
+func TestEralessRereadsWhenIssuedAfterReading(t *testing.T) {
+	deleted := tombstoned(t0.Add(time.Second), true, sale)
+	prior := tokenclaims.Windows{window(at(sale.Add(-time.Hour)), at(sale))}
+
+	t.Run("requireEra true", func(t *testing.T) {
+		now := t0
+		r := answers(ok(stateWith(sale)), ok(deleted))
+		c := newChecker(r, true, &now)
+		_, err := c.Check(context.Background(), tokenFor(era(1)))
+		require.NoError(t, err)
+
+		now = t0.Add(time.Second)
+		tok := issued(withLive(tokenFor(nil, window(at(sale.Add(-time.Hour)), nil))), now)
+		got, err := c.Check(context.Background(), tok)
+
+		require.NoError(t, err, "served per rule 1, not token_stale")
+		require.Len(t, got.Grants, 1)
+		assert.Equal(t, prior, got.Grants[0].Windows)
+		assert.Equal(t, 2, r.callCount())
+	})
+	t.Run("requireEra false reads once", func(t *testing.T) {
+		now := t0
+		r := answers(ok(stateWith(sale)), ok(deleted))
+		c := newChecker(r, false, &now)
+		_, err := c.Check(context.Background(), tokenFor(era(1)))
+		require.NoError(t, err)
+
+		now = t0.Add(time.Second)
+		tok := issued(tokenFor(nil), now)
+		got, err := c.Check(context.Background(), tok)
+
+		require.NoError(t, err)
+		assert.Same(t, tok, got)
+		assert.Equal(t, 1, r.callCount())
+	})
+	t.Run("issued before the reading", func(t *testing.T) {
+		now := t0
+		r := answers(ok(stateWith(sale)), ok(deleted))
+		c := newChecker(r, true, &now)
+		_, err := c.Check(context.Background(), tokenFor(era(1)))
+		require.NoError(t, err)
+
+		now = t0.Add(time.Second)
+		_, err = c.Check(context.Background(), issued(tokenFor(nil), t0.Add(-time.Second)))
+
+		require.ErrorIs(t, err, ErrStale)
+		assert.Equal(t, 1, r.callCount())
+	})
+}
+
+// TestOutageEralessNewerThanLastRead: under REQUIRE_GRANT_ERA, a token issued
+// after the last read of a live car may be the host's answer for a car
+// deleted since, which dq cannot know: control_unavailable, not token_stale.
+func TestOutageEralessNewerThanLastRead(t *testing.T) {
+	now := t0
+	c := newChecker(outage(stateWith()), true, &now)
+	_, err := c.Check(context.Background(), tokenFor(era(0)))
+	require.NoError(t, err)
+
+	now = t0.Add(time.Minute)
+	_, err = c.Check(context.Background(), issued(tokenFor(nil), now.Add(-time.Second)))
+	require.ErrorIs(t, err, ErrUnavailable)
+
+	_, err = c.Check(context.Background(), issued(tokenFor(nil), t0.Add(-time.Minute)))
+	require.ErrorIs(t, err, ErrStale, "issued before the read: nothing deleted since could explain it")
+}
+
+// TestNotFoundRereadForEraGrant: a cached 404 is read again past the cache for
+// a grant that carries an era, as a DID can appear within CacheTTL.
+func TestNotFoundRereadForEraGrant(t *testing.T) {
+	now := t0
+	r := answers(fail(fmt.Errorf("%w: x", client.ErrNotFound)), ok(stateWith()))
+	c := newChecker(r, false, &now)
+	_, err := c.Check(context.Background(), tokenFor(nil))
+	require.NoError(t, err)
+
+	now = t0.Add(3 * time.Second)
+	tok := tokenFor(era(0))
+	got, err := c.Check(context.Background(), tok)
+
+	require.NoError(t, err)
+	assert.Same(t, tok, got)
+	assert.Equal(t, 2, r.callCount())
 }
