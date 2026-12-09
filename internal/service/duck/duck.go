@@ -241,12 +241,20 @@ func bootstrapQueries(cfg Config) []string {
 // DuckDB 2.0's ducklake extension reads and writes 1.0 catalogs unchanged and
 // never migrates one unless asked (AUTOMATIC_MIGRATION), but it CREATES new
 // catalogs at 1.1, which DuckDB 1.5 clients refuse to attach ("catalog version
-// is 1.1, but the extension requires version 1.0"). Pinning 1.0 keeps a fresh
-// catalog (dev wipe, e2e harness, a new node) attachable by any din/dq still on
-// 1.5 during a rollout. The pin is also a guard after migration: attaching a 1.1
-// catalog while requesting 1.0 fails at boot ("Cannot downgrade"), so moving to
-// 1.1 means migrating the catalog and setting DUCKLAKE_VERSION=1.1 on din and
-// dq in the same change.
+// is 1.1, but the extension requires version 1.0"). Pinning 1.0 keeps the shared
+// Postgres catalog, existing or freshly created (dev wipe, a new environment),
+// attachable by din and by any dq still on DuckDB 1.5 during a rollout.
+//
+// The pin protects Postgres catalogs only. A local file catalog (the .ducklake
+// file and its .progress.db meta file) is itself a DuckDB database file, and
+// DuckDB 2.0 rewrites it at 2.0's storage version, so after one 2.0 run DuckDB
+// 1.5 can no longer open it, whatever DUCKLAKE_VERSION says.
+//
+// The pin is also a guard after migration: attaching a 1.1 catalog while
+// requesting 1.0 fails at boot ("Cannot downgrade"), and requesting 1.1 on a 1.0
+// catalog fails unless migration is asked for. Moving to 1.1 is therefore a hard
+// cutover: migrate the catalog, then move din and dq (DUCKLAKE_VERSION=1.1) to it
+// in the same change. config.Settings.Validate accepts only "1.0" and "1.1".
 const DefaultDuckLakeVersion = "1.0"
 
 // attachDuckLakeSQL attaches the DuckLake catalog as schema "lake".

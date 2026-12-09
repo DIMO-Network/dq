@@ -85,7 +85,8 @@ type Config struct {
 	DataPath string `yaml:"DUCKLAKE_DATA_PATH"`
 	// DuckLakeVersion is the DuckLake catalog format version requested on every
 	// ATTACH; empty means DefaultDuckLakeVersion. See DefaultDuckLakeVersion for
-	// why it is pinned and when to change it. Must match din's DUCKLAKE_VERSION.
+	// why it is pinned and when to change it. The catalog is shared with din, so
+	// din must stay able to attach whatever version this names.
 	DuckLakeVersion string `yaml:"DUCKLAKE_VERSION"`
 	// Encrypted attaches the catalog ENCRYPTED. Only a writable (non-read-only)
 	// attach carries it — the materializer — so it can't create a plaintext

@@ -85,9 +85,11 @@ type Settings struct {
 	// DuckLakeDataPath is where DuckLake parquet data files live (s3:// or
 	// a local dir). Must match din's LAKE_DATA_PATH.
 	DuckLakeDataPath string `yaml:"DUCKLAKE_DATA_PATH"`
-	// DuckLakeVersion is the DuckLake catalog format version requested on ATTACH.
-	// Empty means duck.DefaultDuckLakeVersion ("1.0"). Must match din's
-	// DUCKLAKE_VERSION; change it only together with a catalog migration.
+	// DuckLakeVersion is the DuckLake catalog format version requested on ATTACH:
+	// "1.0" or "1.1" (Validate refuses anything else). Empty means
+	// duck.DefaultDuckLakeVersion ("1.0"). The catalog is shared with din, so din
+	// must stay able to attach it: din on DuckDB 1.5 attaches only 1.0 catalogs.
+	// Change it only together with a catalog migration that din moves to as well.
 	DuckLakeVersion string `yaml:"DUCKLAKE_VERSION"`
 	// LakeEncryptionEnabled makes the materializer attach the DuckLake catalog
 	// ENCRYPTED so the decoded tables it writes are encrypted at rest, matching
@@ -326,6 +328,12 @@ func (s *Settings) Validate() error {
 		if !isOrigin(o) {
 			return fmt.Errorf("CORS_ALLOWED_ORIGINS entries must be lowercase scheme://host[:port] with no path, trailing slash or wildcard, as a browser sends Origin; got %q", o)
 		}
+	}
+	switch s.DuckLakeVersion {
+	case "", "1.0", "1.1":
+	default:
+		// DuckLake would refuse it at ATTACH anyway, but as a bootstrap crash-loop.
+		return fmt.Errorf(`DUCKLAKE_VERSION must be "1.0" or "1.1" (empty means "1.0"), got %q; it is the shared catalog's format version, changed only together with a catalog migration din moves to as well (see duck.DefaultDuckLakeVersion)`, s.DuckLakeVersion)
 	}
 	return nil
 }
