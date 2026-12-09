@@ -39,6 +39,10 @@ type Query {
     @mcpExample(description: "Hourly average speed over a time range", query: "query TimeSeries($subject:String!,$from:Time!,$to:Time!) { signals(subject:$subject,interval:\"1h\",from:$from,to:$to) { timestamp speed(agg:AVG) } }")
   """
   SignalsLatest returns the latest signals for a given vehicle DID.
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default), so a source that has not
+  reported in that window returns nothing here.
   """
   signalsLatest(subject: String!, filter: SignalFilter): SignalCollection
     @requiresVehicleToken
@@ -46,6 +50,10 @@ type Query {
     @mcpExample(description: "Latest speed and battery charge", query: "query Latest($subject:String!) { signalsLatest(subject:$subject) { lastSeen speed{timestamp value} powertrainTractionBatteryStateOfChargeCurrent{timestamp value} } }")
   """
   availableSignals returns a list of queryable signal names that have stored data for a given vehicle DID.
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default), so a source that has not
+  reported in that window returns nothing here.
   """
   availableSignals(subject: String!, filter: SignalFilter): [String!]
     @requiresVehicleToken
@@ -53,6 +61,11 @@ type Query {
 
   """
   data summary of all signals for a given vehicle DID
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default). That window applies to the
+  whole response: the signal counts, the event summaries (which are not filtered
+  by source) and firstSeen.
   """
   dataSummary(subject: String!, filter: SignalFilter): DataSummary
     @requiresVehicleToken
@@ -60,6 +73,10 @@ type Query {
 
   """
   signalsSnapshot returns the latest value of every available signal for a vehicle, along with when any signal was last seen.
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default), so a source that has not
+  reported in that window returns nothing here.
   """
   signalsSnapshot(subject: String!, filter: SignalFilter): SignalsSnapshotResponse
     @requiresVehicleToken
@@ -270,6 +287,12 @@ input SignalFilter {
   Filter signals by source DID: a connection's ethr DID, such as
   "did:ethr:137:0xcd445F4c6bDAD32b68a2939b912150Fe3C88803E", or the DID of a
   source that writes under a grant, such as "did:web:relay.example".
+
+  On signalsLatest, latestSignals, availableSignals, dataSummary and
+  signalsSnapshot, a source filter reads only the last 90 days of data (the
+  server's SOURCE_FILTER_LOOKBACK setting; 90 days by default). An empty answer
+  there means the source sent nothing in that window, not that it never did.
+  Time-range queries such as signals are not affected.
   """
   source: String
 }

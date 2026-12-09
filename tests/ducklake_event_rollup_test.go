@@ -54,7 +54,7 @@ func eventSummaryByName(t *testing.T, ctx context.Context, q *duck.Queries, subj
 	first, last time.Time
 } {
 	t.Helper()
-	sums, err := q.GetEventSummaries(ctx, subject)
+	sums, err := q.GetEventSummaries(ctx, subject, nil)
 	require.NoError(t, err)
 	out := map[string]struct {
 		count       uint64

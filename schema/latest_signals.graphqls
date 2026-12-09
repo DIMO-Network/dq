@@ -13,6 +13,10 @@ extend type Query {
 
   Names are not validated against a signal catalog, and the accessor decides which
   stored value is returned, not the signal's declared type.
+
+  With filter.source set, only the last 90 days of data are read (the server's
+  SOURCE_FILTER_LOOKBACK setting; 90 days by default), so a source that has not
+  reported in that window returns nothing here.
   """
   latestSignals(subject: String!, filter: SignalFilter): LatestSignals
     @requiresVehicleToken

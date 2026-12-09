@@ -11,7 +11,6 @@ import (
 	"github.com/99designs/gqlgen/graphql"
 	"github.com/DIMO-Network/dq/internal/coverage"
 	"github.com/DIMO-Network/dq/internal/graph/model"
-	"github.com/DIMO-Network/dq/internal/service/duck"
 	"github.com/DIMO-Network/dq/internal/service/qtypes"
 	"github.com/DIMO-Network/model-garage/pkg/schema"
 	"github.com/DIMO-Network/model-garage/pkg/vss"
@@ -37,7 +36,7 @@ type Backend interface {
 	GetEvents(ctx context.Context, subject string, from, to time.Time, filter *model.EventFilter, limit int) ([]*vss.Event, error)
 	GetEventCounts(ctx context.Context, subject string, from, to time.Time, eventNames []string) ([]*qtypes.EventCount, error)
 	GetEventCountsForRanges(ctx context.Context, subject string, ranges []qtypes.TimeRange, eventNames []string) ([]*qtypes.EventCountForRange, error)
-	GetEventSummaries(ctx context.Context, subject string) ([]*qtypes.EventSummary, error)
+	GetEventSummaries(ctx context.Context, subject string, signalFilter *model.SignalFilter) ([]*qtypes.EventSummary, error)
 }
 
 // SegmentsBackend is the segment-detection surface, implemented by the
@@ -262,7 +261,10 @@ func (r *Repository) GetDataSummary(ctx context.Context, subject string, filter 
 	if err != nil {
 		return nil, handleDBError(ctx, err)
 	}
-	eventSummaries, err := r.query.GetEventSummaries(ctx, subject)
+	// The filter floors the event summaries exactly when it floors the signal
+	// summaries (a source filter: SOURCE_FILTER_LOOKBACK), so firstSeen below
+	// folds one window.
+	eventSummaries, err := r.query.GetEventSummaries(ctx, subject, filter)
 	if err != nil {
 		return nil, handleDBError(ctx, err)
 	}
@@ -298,15 +300,20 @@ func (r *Repository) GetDataSummary(ctx context.Context, subject string, filter 
 }
 
 // GetEvents returns up to limit events for the given DID, from, to and
-// filter, newest first. The limit is clamped server-side (R3 #4): nil/zero
-// falls back to duck.DefaultEventQueryLimit and anything above
-// duck.MaxEventQueryLimit is capped, so the query is never unbounded. A
-// truncated caller pages by moving `to` below the oldest returned timestamp.
+// filter, newest first with a deterministic tiebreak. limit must be in
+// [1, duck.MaxEventQueryLimit] (R3 #4, #79 I3); omitted (nil) means
+// duck.DefaultEventQueryLimit, and anything else is a bad request rather than
+// a silent clamp. A truncated caller pages with the recipe in
+// schema/events.graphqls.
 func (r *Repository) GetEvents(ctx context.Context, did string, from, to time.Time, filter *model.EventFilter, limit *int) ([]*model.Event, error) {
 	if err := validateEventArgs(did, from, to, filter); err != nil {
 		return nil, errorhandler.NewBadRequestError(ctx, err)
 	}
-	allEvents, err := r.query.GetEvents(ctx, did, from, to, filter, duck.ClampEventLimit(limit))
+	n, err := validateEventLimit(limit)
+	if err != nil {
+		return nil, errorhandler.NewBadRequestError(ctx, err)
+	}
+	allEvents, err := r.query.GetEvents(ctx, did, from, to, filter, n)
 	if err != nil {
 		return nil, handleDBError(ctx, err)
 	}

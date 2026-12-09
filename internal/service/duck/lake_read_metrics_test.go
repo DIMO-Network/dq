@@ -128,7 +128,7 @@ func TestEventSummariesPathsTimedSeparately(t *testing.T) {
 	// No events_latest table yet: eventsRollupAvailable is false, so this is the
 	// pure pre-rollup path — scan only, rollup untouched.
 	beforeScan, beforeRollup := lakeReadCount(t, "eventSummariesScan"), lakeReadCount(t, "eventSummariesRollup")
-	_, err := q.GetEventSummaries(ctx, testSubject1)
+	_, err := q.GetEventSummaries(ctx, testSubject1, nil)
 	require.NoError(t, err)
 	assert.Equal(t, beforeScan+1, lakeReadCount(t, "eventSummariesScan"), "the base scan is timed")
 	assert.Equal(t, beforeRollup, lakeReadCount(t, "eventSummariesRollup"), "no rollup read happened")
@@ -143,7 +143,7 @@ func TestEventSummariesPathsTimedSeparately(t *testing.T) {
 	// re-probed on every call while false, so the new table is picked up.
 
 	beforeScan, beforeRollup = lakeReadCount(t, "eventSummariesScan"), lakeReadCount(t, "eventSummariesRollup")
-	_, err = q.GetEventSummaries(ctx, testSubject1)
+	_, err = q.GetEventSummaries(ctx, testSubject1, nil)
 	require.NoError(t, err)
 	assert.Equal(t, beforeRollup+1, lakeReadCount(t, "eventSummariesRollup"), "the rollup read is timed")
 	assert.Equal(t, beforeScan+1, lakeReadCount(t, "eventSummariesScan"),

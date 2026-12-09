@@ -57,7 +57,7 @@ func (f *fakeBackend) GetEventCountsForRanges(context.Context, string, []qtypes.
 	return nil, nil
 }
 
-func (f *fakeBackend) GetEventSummaries(context.Context, string) ([]*qtypes.EventSummary, error) {
+func (f *fakeBackend) GetEventSummaries(context.Context, string, *model.SignalFilter) ([]*qtypes.EventSummary, error) {
 	return nil, nil
 }
 

@@ -210,7 +210,7 @@ func TestGetEventCountsForRanges(t *testing.T) {
 func TestGetEventSummaries(t *testing.T) {
 	q := setupEventFixtures(t)
 
-	summaries, err := q.GetEventSummaries(context.Background(), testSubject1)
+	summaries, err := q.GetEventSummaries(context.Background(), testSubject1, nil)
 	require.NoError(t, err)
 	require.Len(t, summaries, 4)
 
@@ -224,7 +224,7 @@ func TestGetEventSummaries(t *testing.T) {
 	assert.Equal(t, evTripStart, summaries[3].Name)
 
 	t.Run("unknown subject", func(t *testing.T) {
-		summaries, err := q.GetEventSummaries(context.Background(), "did:erc721:1:0x0:404")
+		summaries, err := q.GetEventSummaries(context.Background(), "did:erc721:1:0x0:404", nil)
 		require.NoError(t, err)
 		assert.Empty(t, summaries)
 	})

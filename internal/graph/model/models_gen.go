@@ -639,6 +639,12 @@ type SignalFilter struct {
 	// Filter signals by source DID: a connection's ethr DID, such as
 	// "did:ethr:137:0xcd445F4c6bDAD32b68a2939b912150Fe3C88803E", or the DID of a
 	// source that writes under a grant, such as "did:web:relay.example".
+	//
+	// On signalsLatest, latestSignals, availableSignals, dataSummary and
+	// signalsSnapshot, a source filter reads only the last 90 days of data (the
+	// server's SOURCE_FILTER_LOOKBACK setting; 90 days by default). An empty answer
+	// there means the source sent nothing in that window, not that it never did.
+	// Time-range queries such as signals are not affected.
 	Source *string `json:"source,omitempty"`
 }
 

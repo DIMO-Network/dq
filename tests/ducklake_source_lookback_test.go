@@ -16,6 +16,7 @@ import (
 
 	"github.com/DIMO-Network/dq/internal/graph/model"
 	"github.com/DIMO-Network/dq/internal/materializer"
+	"github.com/DIMO-Network/dq/internal/repositories"
 	"github.com/DIMO-Network/dq/internal/service/duck"
 	"github.com/DIMO-Network/model-garage/pkg/vss"
 	"github.com/rs/zerolog"
@@ -92,4 +93,50 @@ func testSourceAddr(t *testing.T, svc *duck.Service, subject string) string {
 	require.NoError(t, svc.DB().QueryRow(
 		"SELECT source FROM lake.signals WHERE subject = ? LIMIT 1", subject).Scan(&src))
 	return src
+}
+
+// dataSummary with a source filter reports one window: the signal summaries
+// are floored at now-SOURCE_FILTER_LOOKBACK, so the event summaries and the
+// top-level firstSeen are floored too. Without the filter all three cover
+// full history.
+func TestDuckLake_DataSummarySourceFilterFloorsEventsToo(t *testing.T) {
+	ctx := context.Background()
+	svc := newLakeService(t, t.TempDir())
+	db := svc.DB()
+	subject := fmt.Sprintf("did:erc721:137:%s:87", vehicleNFT.Hex())
+
+	oldTS := time.Now().UTC().AddDate(0, 0, -30).Truncate(time.Millisecond) // outside a 7d lookback
+	newTS := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Millisecond)
+	seedRawStatus(t, db, "ds-old", subject, oldTS, speedAt(oldTS, 55))
+	seedRawStatus(t, db, "ds-new", subject, newTS, speedAt(newTS, 99))
+	seedRawEvent(t, svc, deviceEvents("ds-ev-old", subject, oldTS, eventAt(evEngineBlock, oldTS)))
+	seedRawEvent(t, svc, deviceEvents("ds-ev-new", subject, newTS, eventAt(evEngineBlock, newTS)))
+
+	mat, err := materializer.NewDuckLakeMaterializer(ctx, db, zerolog.Nop())
+	require.NoError(t, err)
+	runner := materializer.New(materializer.Config{ChainID: 137, VehicleNFTAddress: vehicleNFT}, zerolog.Nop()).
+		WithDuckLake(mat)
+	require.Positive(t, drainRunner(t, ctx, runner))
+	require.NoError(t, mat.FlushEventRollup(ctx))
+	refreshRollup(t, ctx, mat, time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1))
+
+	q := duck.NewLakeQueries(svc).WithSourceFilterLookback(7 * 24 * time.Hour)
+	repo, err := repositories.NewRepository(repositories.ComposeBackend(q, nil))
+	require.NoError(t, err)
+
+	srcFilter := &model.SignalFilter{Source: ptrStr(testSourceAddr(t, svc, subject))}
+	sum, err := repo.GetDataSummary(ctx, subject, srcFilter)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), sum.NumberOfSignals, "signals are floored at the 7d lookback")
+	require.Len(t, sum.EventDataSummary, 1)
+	assert.Equal(t, uint64(1), sum.EventDataSummary[0].NumberOfEvents, "events are floored at the same lookback")
+	assert.True(t, sum.EventDataSummary[0].FirstSeen.Equal(newTS), "event firstSeen %s", sum.EventDataSummary[0].FirstSeen)
+	assert.True(t, sum.FirstSeen.Equal(newTS), "top-level firstSeen %s must not reach outside the window", sum.FirstSeen)
+
+	sum, err = repo.GetDataSummary(ctx, subject, nil)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), sum.NumberOfSignals)
+	require.Len(t, sum.EventDataSummary, 1)
+	assert.Equal(t, uint64(2), sum.EventDataSummary[0].NumberOfEvents, "without a source filter events cover full history")
+	assert.True(t, sum.FirstSeen.Equal(oldTS), "top-level firstSeen %s", sum.FirstSeen)
 }
