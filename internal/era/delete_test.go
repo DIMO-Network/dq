@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/DIMO-Network/dauth/pkg/tokenclaims"
+	"github.com/DIMO-Network/did-directory/pkg/client"
 	"github.com/DIMO-Network/did-directory/pkg/control"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -444,17 +445,163 @@ func TestEraStampedUnchanged(t *testing.T) {
 	}
 }
 
+// bySubject is a reader that answers each subject from its own state.
+type bySubject map[string]*control.State
+
+func (b bySubject) Control(_ context.Context, did string) (*control.State, error) {
+	if st, ok := b[did]; ok {
+		return st, nil
+	}
+	return nil, fmt.Errorf("%w: %s", client.ErrNotFound, did)
+}
+
 // TestMultiSubjectDeletedCarRefusesToken: one subject left with nothing by a
-// delete refuses the token, as one stale era does.
+// delete refuses the token, as one stale era does, though the other car is
+// live; one left with something keeps it, and the live car keeps everything.
 func TestMultiSubjectDeletedCarRefusesToken(t *testing.T) {
+	const other = "did:dimo:other"
+	reader := bySubject{car: tombstoned(closedAt, true, sale), other: stateWith()}
+	liveCar := func() []tokenclaims.Grant {
+		return withLive(tokenForSubject(other, nil, window(at(sale), nil))).Grants
+	}
 	now := t0
-	c := newChecker(answers(ok(tombstoned(closedAt, true, sale))), false, &now)
-	tok := issued(tokenFor(nil, window(at(sale), at(closedAt))), afterClose)
-	tok.Grants = append(tok.Grants, tokenForSubject("did:dimo:other", nil, window(at(sale), nil)).Grants...)
 
-	_, err := c.Check(context.Background(), tok)
+	t.Run("the live car alone is served whole", func(t *testing.T) {
+		c := newChecker(reader, false, &now)
+		tok := issued(&tokenclaims.Token{Grants: liveCar()}, afterClose)
 
-	require.ErrorIs(t, err, ErrStale)
+		got, err := c.Check(context.Background(), tok)
+
+		require.NoError(t, err)
+		assert.Same(t, tok, got)
+	})
+	t.Run("nothing left on the deleted car", func(t *testing.T) {
+		c := newChecker(reader, false, &now)
+		tok := issued(tokenFor(nil, window(at(sale), at(closedAt))), afterClose)
+		tok.Grants = append(tok.Grants, liveCar()...)
+
+		_, err := c.Check(context.Background(), tok)
+
+		require.ErrorIs(t, err, ErrStale)
+	})
+	t.Run("history left on the deleted car", func(t *testing.T) {
+		c := newChecker(reader, false, &now)
+		tok := issued(tokenFor(nil, window(at(sale.Add(-time.Hour)), at(closedAt))), afterClose)
+		tok.Grants = append(tok.Grants, liveCar()...)
+
+		got, err := c.Check(context.Background(), tok)
+
+		require.NoError(t, err)
+		require.Len(t, got.Grants, 3)
+		assert.Equal(t, tokenclaims.Windows{window(at(sale.Add(-time.Hour)), at(sale))}, got.Grants[0].Windows)
+		assert.Equal(t, liveCar(), got.Grants[1:], "the live car's grants, its unlock included, are untouched")
+	})
+}
+
+func TestGoneEraLessIsStale(t *testing.T) {
+	for _, requireEra := range []bool{false, true} {
+		t.Run(fmt.Sprintf("requireEra %t", requireEra), func(t *testing.T) {
+			now := t0
+			c := newChecker(answers(fail(fmt.Errorf("%w: x", client.ErrGone))), requireEra, &now)
+			unavailable := testutil.ToFloat64(controlUnavailableTotal)
+
+			_, err := c.Check(context.Background(), issued(tokenFor(nil, window(at(sale), nil)), afterClose))
+
+			require.ErrorIs(t, err, ErrStale)
+			assert.Equal(t, unavailable, testutil.ToFloat64(controlUnavailableTotal))
+		})
+	}
+}
+
+// TestNotFoundCached: a 404 is reused for CacheTTL like any read.
+func TestNotFoundCached(t *testing.T) {
+	notFound := fail(fmt.Errorf("%w: x", client.ErrNotFound))
+	t.Run("without an era", func(t *testing.T) {
+		now := t0
+		r := answers(notFound)
+		c := newChecker(r, false, &now)
+		tok := tokenFor(nil)
+
+		for range 3 {
+			got, err := c.Check(context.Background(), tok)
+			require.NoError(t, err)
+			assert.Same(t, tok, got)
+		}
+		assert.Equal(t, 1, r.callCount())
+
+		now = t0.Add(CacheTTL)
+		_, err := c.Check(context.Background(), tok)
+		require.NoError(t, err)
+		assert.Equal(t, 2, r.callCount())
+	})
+	t.Run("with an era", func(t *testing.T) {
+		now := t0
+		r := answers(notFound)
+		c := newChecker(r, false, &now)
+
+		for range 3 {
+			_, err := c.Check(context.Background(), tokenFor(era(0)))
+			require.ErrorIs(t, err, ErrStale)
+			require.ErrorIs(t, err, client.ErrNotFound)
+		}
+		assert.Equal(t, 1, r.callCount())
+	})
+}
+
+// TestNotFoundThenOutage: a 404 is recorded, so an outage after it decides
+// the DID as not held: rule 4 for a grant without an era, stale for one with
+// an era, and never control_unavailable.
+func TestNotFoundThenOutage(t *testing.T) {
+	for _, requireEra := range []bool{false, true} {
+		t.Run(fmt.Sprintf("requireEra %t", requireEra), func(t *testing.T) {
+			now := t0
+			c := newChecker(answers(fail(fmt.Errorf("%w: x", client.ErrNotFound)), fail(errors.New("connection refused"))), requireEra, &now)
+			tok := tokenFor(nil)
+			_, err := c.Check(context.Background(), tok)
+			if requireEra {
+				require.ErrorIs(t, err, ErrStale)
+			} else {
+				require.NoError(t, err)
+			}
+
+			now = t0.Add(time.Minute)
+			got, err := c.Check(context.Background(), tok)
+
+			if requireEra {
+				require.ErrorIs(t, err, ErrStale)
+			} else {
+				require.NoError(t, err)
+				assert.Same(t, tok, got)
+			}
+			_, err = c.Check(context.Background(), tokenFor(era(0)))
+			require.ErrorIs(t, err, ErrStale)
+		})
+	}
+}
+
+// TestOutageRememberedSoftDecidesOnItsState: the last read found a soft
+// tombstone not yet in effect. A tombstone is final, so during an outage the
+// grant's era is judged against that state at now, as a fresh read would
+// judge it, rather than clipped at the last read.
+func TestOutageRememberedSoftDecidesOnItsState(t *testing.T) {
+	end := t0.Add(2 * time.Minute)
+	now := t0
+	c := newChecker(outage(tombstoned(end, false)), false, &now)
+	tok := withLive(tokenFor(era(0), window(at(t0.Add(-time.Hour)), nil)))
+	got, err := c.Check(context.Background(), tok)
+	require.NoError(t, err)
+	require.Same(t, tok, got)
+
+	now = t0.Add(time.Minute)
+	got, err = c.Check(context.Background(), tok)
+	require.NoError(t, err, "era 0 is still in force: served as a fresh read would serve it")
+	assert.Same(t, tok, got)
+
+	now = t0.Add(8 * time.Minute)
+	got, err = c.Check(context.Background(), tok)
+
+	require.ErrorIs(t, err, ErrStale, "the tombstone took effect at its end; no era is in force")
+	assert.Nil(t, got)
 }
 
 // controlStateVectors loads did-directory's testdata/vectors/control-state.json

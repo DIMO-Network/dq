@@ -93,23 +93,28 @@ type Checker struct {
 }
 
 // reading is one control state read. cached is set when it came from the
-// cache rather than the directory.
+// cache rather than the directory. notHeld is set when the directory answered
+// 404: it does not hold the DID, and state is then empty. A 404 is cached and
+// confirmed like any read.
 type reading struct {
 	state     *control.State
 	fetchedAt time.Time
 	cached    bool
+	notHeld   bool
 }
 
 // confirmation records what the latest successful read, fetched at at, found
-// in force: era, or no era at all when none is set (a deactivated DID). When
-// the DID was deactivated, closed is the state the read found: a tombstone is
-// final, so that state holds for good, and while the directory cannot be read
-// the delete rules are applied to it as to a fresh read.
+// in force: era, or no era at all when none is set (a deactivated DID, or one
+// the directory does not hold, when notHeld is set). When the DID was
+// deactivated, closed is the state the read found: a tombstone is final, so
+// that state holds for good, and while the directory cannot be read every rule
+// is applied to it as to a fresh read.
 type confirmation struct {
-	era    uint64
-	none   bool
-	at     time.Time
-	closed *control.State
+	era     uint64
+	none    bool
+	notHeld bool
+	at      time.Time
+	closed  *control.State
 }
 
 // verdict is what the checker decided for one subject's grants.
@@ -252,16 +257,28 @@ func (c *Checker) verify(ctx context.Context, subject string, grantEra uint64, n
 		}
 		e = c.observe(subject, r, now)
 	}
-	if err := refuseHardDeletedEra(subject, r.state, grantEra); err != nil {
+	if r.notHeld {
+		return verdict{}, fmt.Errorf("%w: %w: %s", ErrStale, client.ErrNotFound, subject)
+	}
+	if err := judgeEra(subject, r.state, e, grantEra); err != nil {
 		return verdict{}, err
+	}
+	return verdict{}, nil
+}
+
+// judgeEra applies rules 1 and 2 to a grant era on st, whose era in force at
+// the time of the check is e.
+func judgeEra(subject string, st *control.State, e *control.Era, grantEra uint64) error {
+	if err := refuseHardDeletedEra(subject, st, grantEra); err != nil {
+		return err
 	}
 	switch {
 	case e == nil:
-		return verdict{}, fmt.Errorf("%w: %s has no control era in force", ErrStale, subject)
+		return fmt.Errorf("%w: %s has no control era in force", ErrStale, subject)
 	case grantEra != e.Number:
-		return verdict{}, fmt.Errorf("%w: %s: grant era %d, era in force %d", ErrStale, subject, grantEra, e.Number)
+		return fmt.Errorf("%w: %s: grant era %d, era in force %d", ErrStale, subject, grantEra, e.Number)
 	}
-	return verdict{}, nil
+	return nil
 }
 
 // refuseHardDeletedEra is rule 1 for a grant that carries an era: on a
@@ -293,6 +310,18 @@ func (c *Checker) eraless(tok *tokenclaims.Token, subject string, st *control.St
 	if st.HardDeleted {
 		// Rule 1. An absent hardDeletedFrom is the genesis era, open at the
 		// front: the whole history is the deleted era's.
+		//
+		// Neither iat nor REQUIRE_GRANT_ERA matters here. So under
+		// REQUIRE_GRANT_ERA a token without an era minted before the delete,
+		// stale while the car was live (rule 4), is served once the car is
+		// hard-deleted, cut at hardDeletedFrom. That is safe: nothing at or
+		// after hardDeletedFrom is served, and what is left is the earlier
+		// eras' history the host keeps for retained grants. The only such
+		// tokens are from before dauth stamped eras (#33), and the rollout
+		// rule (REQUIRE_GRANT_ERA on 2 hours after that, the longest token
+		// lifetime) means none is alive by then. It must not depend on iat:
+		// the host leaves the era out of the seller's history from the moment
+		// the hard delete is accepted, before its effectiveAt.
 		if st.HardDeletedFrom == nil {
 			return verdict{}, fmt.Errorf("%w: %s was hard-deleted from genesis", ErrStale, subject)
 		}
@@ -337,18 +366,20 @@ func issuedSince(tok *tokenclaims.Token, t time.Time) bool {
 // already ended.
 func (c *Checker) observe(subject string, r reading, now time.Time) *control.Era {
 	e := r.state.EraAt(now)
-	c.confirm(subject, r.state, e, r.fetchedAt, now)
+	c.confirm(subject, r, e, now)
 	return e
 }
 
-// unreadable decides a subject whose control state could not be read: an
-// unknown or deactivated DID is stale. Otherwise the last successful read
-// decides (decision 44): a grant in the final era of a car it found
-// hard-deleted, behind the era it found in force, or for a DID it found with
-// none, is stale; a grant for that era is clipped at the read; anything else,
-// or no read within ConfirmedTTL, is refused with control_unavailable.
+// unreadable decides a subject whose control state could not be read: a
+// deactivated DID (410) is stale. Otherwise the last successful read within
+// ConfirmedTTL decides (decision 44). When it found the DID deactivated, that
+// state is final, so the grant is judged on it at now exactly as a fresh read
+// would judge it, soft or hard. Otherwise a grant behind the era it found in
+// force, or for a DID it found with none or did not hold, is stale; a grant
+// for that era is clipped at the read; anything else, or no such read, is
+// refused with control_unavailable.
 func (c *Checker) unreadable(ctx context.Context, subject string, grantEra uint64, now time.Time, err error) (verdict, error) {
-	if errors.Is(err, client.ErrNotFound) || errors.Is(err, client.ErrGone) {
+	if errors.Is(err, client.ErrGone) {
 		return verdict{}, fmt.Errorf("%w: %w", ErrStale, err)
 	}
 	if ctx.Err() != nil {
@@ -359,10 +390,12 @@ func (c *Checker) unreadable(ctx context.Context, subject string, grantEra uint6
 	cf, ok := c.lastConfirmed(subject, now)
 	log := c.log.Warn().Err(err).Str("subject", subject)
 	if ok && cf.closed != nil {
-		if hard := refuseHardDeletedEra(subject, cf.closed, grantEra); hard != nil {
-			log.Time("readAt", cf.at).Msg("control state unreadable; the last read found the car hard-deleted in this era: refusing as stale")
-			return verdict{}, fmt.Errorf("%w: %w", hard, err)
+		if judged := judgeEra(subject, cf.closed, cf.closed.EraAt(now), grantEra); judged != nil {
+			log.Time("readAt", cf.at).Bool("hard", cf.closed.HardDeleted).Msg("control state unreadable; judged on the deleted car's final state: refusing as stale")
+			return verdict{}, fmt.Errorf("%w (control state unreadable: %w)", judged, err)
 		}
+		log.Time("readAt", cf.at).Msg("control state unreadable; judged on the deleted car's final state: the era is still in force")
+		return verdict{}, nil
 	}
 	switch {
 	case !ok || (!cf.none && grantEra > cf.era):
@@ -381,16 +414,14 @@ func (c *Checker) unreadable(ctx context.Context, subject string, grantEra uint6
 }
 
 // unreadableEraless decides grants without an era whose control state could
-// not be read. A DID the directory does not hold was never deleted, so rule 4
-// decides it; a 410 is stale, as for a grant with an era. Otherwise the last
+// not be read. A 410 is stale, as for a grant with an era. Otherwise the last
 // successful read within ConfirmedTTL decides: a deletion it found is final,
-// so rules 1 and 3 apply to the state it read; a live car takes rule 4. With no
-// such read, a deleted car's grants cannot be told apart, so the request is
-// refused with control_unavailable.
+// so rules 1 and 3 apply to the state it read; a live car, or a DID the
+// directory did not hold and so never deleted, takes rule 4. With no such
+// read, a deleted car's grants cannot be told apart, so the request is refused
+// with control_unavailable.
 func (c *Checker) unreadableEraless(ctx context.Context, tok *tokenclaims.Token, subject string, now time.Time, err error) (verdict, error) {
 	switch {
-	case errors.Is(err, client.ErrNotFound):
-		return c.eraless(tok, subject, &control.State{DID: subject}, now)
 	case errors.Is(err, client.ErrGone):
 		return verdict{}, fmt.Errorf("%w: %w", ErrStale, err)
 	case ctx.Err() != nil:
@@ -407,7 +438,7 @@ func (c *Checker) unreadableEraless(ctx context.Context, tok *tokenclaims.Token,
 		log.Time("readAt", cf.at).Bool("hard", cf.closed.HardDeleted).Msg("control state unreadable; the last read found the car deleted: applying the delete rules to it")
 		return c.eraless(tok, subject, cf.closed, now)
 	}
-	log.Time("readAt", cf.at).Msg("control state unreadable; the last read found the car live")
+	log.Time("readAt", cf.at).Bool("notHeld", cf.notHeld).Msg("control state unreadable; the last read found the car live or not held")
 	return c.eraless(tok, subject, &control.State{DID: subject}, now)
 }
 
@@ -466,7 +497,10 @@ func (c *Checker) cached(subject string, now time.Time) (reading, bool) {
 	return r, true
 }
 
-// fetch reads subject's control state from the directory and caches it.
+// fetch reads subject's control state from the directory and caches it. A
+// 404 is an answer, not a failure: it is returned and cached as a reading
+// with notHeld set, so a DID the directory does not hold is not read again on
+// every check.
 func (c *Checker) fetch(ctx context.Context, subject string) (reading, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readTimeout)
 	defer cancel()
@@ -474,10 +508,14 @@ func (c *Checker) fetch(ctx context.Context, subject string) (reading, error) {
 	start := time.Now()
 	state, err := c.reader.Control(ctx, subject)
 	controlReadSeconds.WithLabelValues(readResult(err)).Observe(time.Since(start).Seconds())
-	if err != nil {
+	notHeld := errors.Is(err, client.ErrNotFound)
+	if err != nil && !notHeld {
 		return reading{}, err
 	}
-	r := reading{state: state, fetchedAt: fetchedAt}
+	if notHeld {
+		state = &control.State{DID: subject}
+	}
+	r := reading{state: state, fetchedAt: fetchedAt, notHeld: notHeld}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// A bypass and a plain read of the same subject can finish out of order;
@@ -502,23 +540,24 @@ func readResult(err error) string {
 	}
 }
 
-// confirm records that a read fetched at at found era in force for subject,
-// or no era when it is nil, and st itself when st is deactivated, keeping
-// whichever read is later. A deactivated DID is recorded rather than
-// forgotten, so that a check still holding an older read cannot restore the
-// era it ended.
-func (c *Checker) confirm(subject string, st *control.State, era *control.Era, at, now time.Time) {
+// confirm records that read r found era in force for subject, or no era when
+// it is nil, whether the directory held the DID, and r's state itself when it
+// is deactivated, keeping whichever read is later. A deactivated DID is
+// recorded rather than forgotten, so that a check still holding an older read
+// cannot restore the era it ended.
+func (c *Checker) confirm(subject string, r reading, era *control.Era, now time.Time) {
+	at := r.fetchedAt
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if cur, ok := c.confirmed[subject]; ok && cur.at.After(at) {
 		return
 	}
-	cf := confirmation{none: era == nil, at: at}
+	cf := confirmation{none: era == nil, notHeld: r.notHeld, at: at}
 	if era != nil {
 		cf.era = era.Number
 	}
-	if st.Deactivated {
-		cf.closed = st
+	if r.state.Deactivated {
+		cf.closed = r.state
 	}
 	c.confirmed[subject] = cf
 	sweep(c.confirmed, &c.nextConfirmedSweep, func(cf confirmation) bool { return now.Sub(cf.at) >= ConfirmedTTL })
