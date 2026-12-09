@@ -13,12 +13,14 @@ var tokenStaleTotal = promauto.NewCounter(prometheus.CounterOpts{
 })
 
 // controlUnavailableTotal counts subjects whose control state could not be
-// read, so the last successful read decided them: grants clipped at it,
-// refused as stale by it, or refused outright with control_unavailable
-// (decision 44). Any increase is alerted on.
+// read, so the last successful read decided them (decision 44): grants clipped
+// at it, refused as stale by it, refused outright with control_unavailable,
+// served unchecked by rule 4 on a live or not-held confirmation, cut by rule 1
+// or 3 on a remembered tombstone, or served whole on a remembered soft
+// tombstone that has not taken effect yet. Any increase is alerted on.
 var controlUnavailableTotal = promauto.NewCounter(prometheus.CounterOpts{
 	Name: "dq_control_unavailable_total",
-	Help: "Subjects whose control state could not be read: grants clipped at the last confirmed read, refused as stale by it, or refused with control_unavailable.",
+	Help: "Subjects whose control state could not be read, decided by the last confirmed read instead: grants clipped at it, refused as stale by it, refused with control_unavailable, served unchecked on a live or not-held confirmation, cut by the delete rules on a remembered tombstone, or served whole on a remembered soft tombstone not yet in effect.",
 })
 
 // tokenEraMissingTotal counts subjects whose grants carry no era and were

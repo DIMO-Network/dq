@@ -46,8 +46,11 @@ spec:
             summary: GraphQL error rate above 5%
             description: More than 5% of GraphQL requests are erroring; check catalog/S3 health and recent deploys.
         # Every request dq could not check against the vehicle's control era
-        # (decision 44): it served data clipped at the last confirmed read, or
-        # refused it with 503 control_unavailable. Any one is worth a look.
+        # (decision 44): it decided on the last confirmed read instead, serving
+        # data clipped at it, unchecked (a live or not-held car), cut by the
+        # delete rules on a remembered tombstone, or whole on a soft tombstone
+        # not yet in effect, or refused it with token_stale or 503
+        # control_unavailable. Any one is worth a look.
         - alert: DQControlUnavailable
           expr: sum(increase(dq_control_unavailable_total[5m])) > 0
           for: 0m
@@ -57,8 +60,12 @@ spec:
             summary: dq served clipped data or refused it because the directory could not be read
             description: >-
               dq could not read vehicles' control state from DIRECTORY_URL, so it
-              clipped grants at the last confirmed read or refused them with 503
-              control_unavailable (did-directory spec decision 44). Check the
+              decided on the last confirmed read instead: it clipped grants at it,
+              served them unchecked for a car it found live or not held, cut them
+              by the delete rules for a car it found deleted, served them whole
+              for a soft delete not yet in effect, or refused them with
+              token_stale or 503 control_unavailable (did-directory spec decision
+              44). Check the
               directory's health and dq's dq_control_read_seconds{result="error"}.
 {{- if (.Values.prometheusRule | default dict).materializerEnabled }}
     # The entire dq-materializer group (its alerts AND the dq:pipeline_snapshot_backlog

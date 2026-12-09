@@ -42,9 +42,9 @@ A deleted car's tombstone ends its final era. dq reads the control state for gra
 3. **Soft delete:** a grant without an era, on a deactivated car with no era in force, in a token issued at or after the final era's end, keeps its windows up to that end and loses its live abilities.
 4. **Otherwise** a grant without an era is `token_stale` under `REQUIRE_GRANT_ERA`, and served unchecked without it.
 
-A car left with nothing after a cut is `token_stale`. A tombstone is final, so during a directory outage the last read that found the car deleted decides it the same way; a grant without an era and no read on file within 2 hours 10 minutes gets `control_unavailable`. Metrics: `dq_token_era_missing_total` counts grants without an era served unchecked; `dq_token_closed_era_total{mode="soft"|"hard"}` counts those served cut because the car was deleted, which `REQUIRE_GRANT_ERA` keeps serving.
+A car left with nothing after a cut is `token_stale`. A tombstone is final, so during a directory outage the last read that found the car deleted decides it the same way; a grant without an era and no read on file within 2 hours 10 minutes gets `control_unavailable`. Metrics: `dq_token_era_missing_total` counts subjects whose grants carry no era, served unchecked; `dq_token_closed_era_total{mode="soft"|"hard"}` counts those served cut because the car was deleted, which `REQUIRE_GRANT_ERA` keeps serving.
 
-In the charts, `TOKEN_EXCHANGE_ISSUER_URL` is dauth's `<public URL>/exchange` and `TOKEN_EXCHANGE_JWK_KEY_SET_URL` is `<public URL>/exchange/keys`; prod reads the directory at `http://did-directory-prod:8080` and leaves `REQUIRE_GRANT_ERA` off.
+In the charts, `TOKEN_EXCHANGE_ISSUER_URL` is dauth's `<public URL>/exchange` and `TOKEN_EXCHANGE_JWK_KEY_SET_URL` is `<public URL>/exchange/keys`; dev and prod read the directory in-cluster, at `http://did-directory-dev:8080` and `http://did-directory-prod:8080`, and leave `REQUIRE_GRANT_ERA` off.
 
 ## Migrating
 

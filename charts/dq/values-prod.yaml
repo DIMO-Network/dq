@@ -58,7 +58,8 @@ env:
   FETCH_GRPC_REQUIRE_JWT: 'true'
   # Control state for the era check, read in-cluster like dauth prod does.
   DIRECTORY_URL: http://did-directory-prod:8080
-  # Stays off until the car-delete rules ship.
+  # Turn on once dq_token_era_missing_total has not moved for longer than the
+  # longest token lifetime (2 hours): no live token is then without an era.
   REQUIRE_GRANT_ERA: 'false'
 ingress:
   enabled: true
