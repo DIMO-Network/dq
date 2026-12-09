@@ -72,6 +72,10 @@ env:
   # The fetch gRPC port has no per-request authz. Leave false in dev (or set the
   # NetworkPolicy); values-prod requires a JWT.
   FETCH_GRPC_REQUIRE_JWT: 'false'
+  # Control state for the grant era check (401 token_stale once a car is
+  # sold). REQUIRE_GRANT_ERA stays false until every live token carries an era.
+  DIRECTORY_URL: https://did.dev.dimo.zone
+  REQUIRE_GRANT_ERA: 'false'
   MATERIALIZER_ENABLED: 'false'
   MATERIALIZER_POLL_INTERVAL: 15s
   # DuckDB runtime sizing (CHD-20). memory_limit must be ~75% of the pod memory

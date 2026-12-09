@@ -53,6 +53,9 @@ env:
   # Lock down the unauthenticated gRPC fetch port in prod (it returns any
   # subject's raw data). Require a JWT; optionally also enable the NetworkPolicy.
   FETCH_GRPC_REQUIRE_JWT: 'true'
+  # The grant era check stays off in prod for now. Blank, not absent: an absent
+  # key would inherit values.yaml's dev directory.
+  DIRECTORY_URL: ''
 ingress:
   enabled: true
   className: nginx
