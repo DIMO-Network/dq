@@ -1,15 +1,19 @@
 package duck
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/require"
 )
 
@@ -196,8 +200,9 @@ func TestParseProfileFilesRead(t *testing.T) {
 		{"operator_type":"TABLE_SCAN","extra_info":{"Table":"raw_events","Total Files Read":"90"},"children":[]},
 		{"operator_type":"TABLE_SCAN","extra_info":{"Table":"other","Total Files Read":"7"},"children":[]}]}`)
 
-	files, ok := parseProfileFilesRead(ducklakePlan)
+	files, ok, tree := parseProfileFilesRead(ducklakePlan)
 	require.True(t, ok)
+	require.True(t, tree)
 	require.Equal(t, int64(90), files, "the widest scan characterises the read, so max not sum")
 
 	// DuckDB 2.0 shape: metric groups at the top level, the operator tree under
@@ -206,18 +211,26 @@ func TestParseProfileFilesRead(t *testing.T) {
 		{"type":"RESULT_COLLECTOR","extra_info":{},"children":[
 			{"type":"UNGROUPED_AGGREGATE","extra_info":{"Aggregates":"count_star()"},"children":[
 				{"type":"TABLE_SCAN","extra_info":{"Table":"lake.main.raw_events","Total Files Read":"3","Inlined Tables Read":"1"},"children":[]}]}]}]}`)
-	files, ok = parseProfileFilesRead(v2Plan)
+	files, ok, tree = parseProfileFilesRead(v2Plan)
 	require.True(t, ok, "the DuckDB 2.0 profiling layout must still yield the file count")
+	require.True(t, tree)
 	require.Equal(t, int64(3), files)
 
 	// A plan with no file count (a range scan, an in-memory table) suppresses the
-	// metric rather than reporting zero files read.
-	_, ok = parseProfileFilesRead([]byte(`{"extra_info":{"Function":"RANGE"},"children":[]}`))
+	// metric rather than reporting zero files read, but its tree is still known.
+	_, ok, tree = parseProfileFilesRead([]byte(`{"operator":[{"type":"TABLE_SCAN","extra_info":{"Function":"RANGE"},"children":[]}]}`))
 	require.False(t, ok)
+	require.True(t, tree)
 
 	// Malformed JSON must not panic the read that already returned rows.
-	_, ok = parseProfileFilesRead([]byte("{not json"))
+	_, ok, tree = parseProfileFilesRead([]byte("{not json"))
 	require.False(t, ok)
+	require.False(t, tree)
+
+	// A layout with the tree somewhere the walk doesn't look is not a known tree.
+	_, ok, tree = parseProfileFilesRead([]byte(`{"query":{"total_time":0.01},"plan":[{"type":"TABLE_SCAN"}]}`))
+	require.False(t, ok)
+	require.False(t, tree)
 }
 
 // TestQueryLake_ProfilingRecordsFilesRead runs a profiled read against a real
@@ -328,4 +341,65 @@ func TestQueryLake_ProfilingWorksWithPoisonRecovery(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries, "the profiling file must not outlive the read")
+}
+
+// captureLog points the global logger the probe writes through at a buffer for
+// the rest of the test.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := zlog.Logger
+	zlog.Logger = zerolog.New(&buf)
+	t.Cleanup(func() { zlog.Logger = prev })
+	return &buf
+}
+
+// writeProfile writes body where DuckDB would have put a read's profiling JSON
+// and returns the lakeRows that observes it.
+func writeProfile(t *testing.T, svc *Service, op, body string) *lakeRows {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "profile.json")
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+	return &lakeRows{op: op, svc: svc, profilePath: path}
+}
+
+// A profile whose layout the parser doesn't know (DuckDB moved the operator tree
+// again) or that isn't JSON at all must not take dq_lake_files_read silent with
+// nothing in the log: it warns, once, and never panics the read it measures.
+func TestObserveProfile_UnrecognizedLayoutWarnsOnce(t *testing.T) {
+	logs := captureLog(t)
+	svc := &Service{}
+	const op = "probeUnrecognized"
+	before := histCount(t, lakeFilesRead, op)
+
+	for _, body := range []string{
+		`{"query":{"total_time":0.01},"plan":[{"type":"TABLE_SCAN","extra_info":{"Total Files Read":"3"}}]}`,
+		`{not json`,
+		`{"operator":[]}`,
+	} {
+		r := writeProfile(t, svc, op, body)
+		require.NotPanics(t, r.observeProfile)
+		require.NoFileExists(t, r.profilePath, "the profile carries filter literals and must always be removed")
+	}
+
+	require.Equal(t, 1, strings.Count(logs.String(), "no recognizable operator tree"),
+		"one warning per process, not one per read: %s", logs.String())
+	require.Contains(t, logs.String(), `"level":"warn"`)
+	require.Equal(t, before, histCount(t, lakeFilesRead, op), "nothing parsed, so nothing observed")
+	require.False(t, svc.profileBroken.Load(), "an unrecognized profile is not a broken profiler")
+}
+
+// A recognized operator tree is not drift, even without a file count (a plan
+// with no DuckLake scan): no warning.
+func TestObserveProfile_RecognizedTreeDoesNotWarn(t *testing.T) {
+	logs := captureLog(t)
+	svc := &Service{}
+	for _, body := range []string{
+		`{"operator":[{"type":"PROJECTION","extra_info":{},"children":[{"type":"DUMMY_SCAN","extra_info":{},"children":[]}]}]}`,
+		`{"extra_info":{},"children":[{"operator_type":"PROJECTION","extra_info":{},"children":[]}]}`,
+		`{"operator":[{"type":"TABLE_SCAN","extra_info":{"Total Files Read":"2"},"children":[]}]}`,
+	} {
+		require.NotPanics(t, writeProfile(t, svc, "probeRecognized", body).observeProfile)
+	}
+	require.Empty(t, logs.String())
 }

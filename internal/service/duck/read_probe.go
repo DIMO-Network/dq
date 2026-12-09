@@ -6,9 +6,11 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -201,9 +203,36 @@ func (r *lakeRows) observeProfile() {
 		// (cancelled, failed). Not worth a log per occurrence.
 		return
 	}
-	if files, ok := parseProfileFilesRead(raw); ok {
+	files, ok, tree := parseProfileFilesRead(raw)
+	if ok {
 		lakeFilesRead.WithLabelValues(r.op).Observe(float64(files))
+		return
 	}
+	// A recognized tree with no file count is an ordinary plan without a DuckLake
+	// scan. No tree at all means DuckDB changed the profiling layout (as 2.0 did)
+	// or wrote something that isn't JSON. Then dq_lake_files_read stops getting
+	// observations, which looks exactly like profiling being off. Say so, once:
+	// every profiled read would repeat it.
+	if !tree && r.svc.profileUnrecognized.CompareAndSwap(false, true) {
+		zlog.Warn().Str("op", r.op).Strs("top_level_keys", profileTopLevelKeys(raw)).
+			Msg("DuckDB profiling output has no recognizable operator tree; dq_lake_files_read is not being observed (logged once per process)")
+	}
+}
+
+// profileTopLevelKeys names the root keys of a profiling JSON for the
+// unrecognized-layout warning: they show where the tree moved to. Only the keys,
+// never values, because the plan carries the query's filter literals (subject
+// DIDs among them). Nil when the output is not a JSON object.
+func profileTopLevelKeys(raw []byte) []string {
+	var root map[string]json.RawMessage
+	if json.Unmarshal(raw, &root) != nil {
+		return nil
+	}
+	keys := slices.Sorted(maps.Keys(root))
+	if len(keys) > 20 {
+		keys = keys[:20]
+	}
+	return keys
 }
 
 // filesReadRE extracts DuckLake's file count from a scan operator's extra_info,
@@ -225,11 +254,17 @@ type profileNode struct {
 // count any scan operator reported. Max rather than sum: a plan with several
 // scans reports each, and the widest one characterises the read — summing would
 // inflate a self-join into looking like twice the S3 traffic it caused.
-func parseProfileFilesRead(raw []byte) (files int64, ok bool) {
+//
+// tree reports whether raw held an operator tree in a layout the walk knows: a
+// JSON object whose root has at least one node under "operator" (2.0) or
+// "children" (pre-2.0). False means the parser no longer understands DuckDB's
+// output, rather than that the plan had no DuckLake scan.
+func parseProfileFilesRead(raw []byte) (files int64, ok, tree bool) {
 	var root profileNode
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return 0, false
+		return 0, false, false
 	}
+	tree = len(root.Operator) > 0 || len(root.Children) > 0
 	var walk func(profileNode)
 	walk = func(n profileNode) {
 		if m := filesReadRE.FindSubmatch(n.ExtraInfo); m != nil {
@@ -245,7 +280,7 @@ func parseProfileFilesRead(raw []byte) (files int64, ok bool) {
 		}
 	}
 	walk(root)
-	return files, ok
+	return files, ok, tree
 }
 
 // profileDisabledTotal counts processes that turned profiling off after it

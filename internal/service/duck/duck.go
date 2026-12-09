@@ -32,6 +32,9 @@ type Service struct {
 	// profileBroken latches once DuckDB profiling panics, so the pinned-connection
 	// path is abandoned for the life of the process. See lakeRows.observeProfile.
 	profileBroken atomic.Bool
+	// profileUnrecognized latches the first profile with no operator tree the
+	// parser recognizes, so that warning logs once. See lakeRows.observeProfile.
+	profileUnrecognized atomic.Bool
 }
 
 // NewService opens an in-memory DuckDB database and applies the bootstrap
