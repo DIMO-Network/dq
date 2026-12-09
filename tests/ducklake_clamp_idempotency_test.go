@@ -60,11 +60,16 @@ func TestDuckLake_ClampCollapsesIntraBatchEpochTicks(t *testing.T) {
 		"SELECT value_number FROM lake.signals WHERE subject = ? AND name = 'speed'", subject).Scan(&v))
 	assert.Equal(t, 30.0, v, "the LAST reading (highest raw timestamp) must win deterministically")
 
-	// Rollup agrees with a full recompute.
+	// The rollup counts the collapsed reading once, and agrees with a full
+	// recompute. Since dq#55 nothing maintains lake.signals_latest at decode
+	// time, so run the production daily refresh first, over a boundary past
+	// every seeded row.
+	refreshRollup(t, ctx, mat, time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1))
 	var rollupCount int
 	require.NoError(t, db.QueryRowContext(ctx,
 		"SELECT count FROM lake.signals_latest WHERE subject = ? AND name = 'speed'", subject).Scan(&rollupCount))
 	assert.Equal(t, 1, rollupCount)
+	assertRollupMatchesOracle(t, ctx, db)
 }
 
 func TestDuckLake_ClampDedupsAgainstPreClampAtRestRows(t *testing.T) {

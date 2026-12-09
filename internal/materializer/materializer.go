@@ -16,6 +16,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/DIMO-Network/cloudevent"
@@ -50,6 +51,11 @@ type Config struct {
 	// catch-up the rollup is always flushed regardless. Defaults to PollInterval;
 	// ignored in BackfillMode (one flush at catch-up).
 	RollupInterval time.Duration
+	// RawTypesInterval is how often the lake.raw_types_latest full rebuild runs
+	// (dq#40) — a whole-table pass over raw_events, so the interval trades S3
+	// scan traffic against availableCloudEventTypes staleness. Defaults to
+	// defaultRawTypesInterval (15m).
+	RawTypesInterval time.Duration
 }
 
 const defaultPollInterval = 15 * time.Second
@@ -63,6 +69,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.RollupInterval <= 0 {
 		c.RollupInterval = c.PollInterval
+	}
+	if c.RawTypesInterval <= 0 {
+		c.RawTypesInterval = defaultRawTypesInterval
 	}
 	return c
 }
@@ -103,10 +112,23 @@ func (r *Runner) Run(ctx context.Context) error {
 	// anti-join). The flush-cadence half of backfill mode lives in this loop.
 	r.lake.WithBackfillMode(r.cfg.BackfillMode)
 
+	// Load the daily-rollup watermark BEFORE the first pass (dq#55): the hot
+	// path's late-subject marking is gated on it, and batches committed before
+	// the load would silently skip their marks. A failure is retried lazily by
+	// MaybeDailyRollupRefresh; refusing to decode over it would be backwards.
+	if err := r.lake.LoadDailyRollupState(ctx); err != nil && ctx.Err() == nil {
+		r.log.Error().Err(err).Msg("could not load daily rollup state; will retry at the next caught-up pass")
+	}
+
 	ticker := time.NewTicker(r.cfg.PollInterval)
 	defer ticker.Stop()
 	lastPrune := time.Now()
 	lastRollup := time.Now()
+	// Zero, not now: the first pass rebuilds raw_types_latest immediately. That
+	// is what backfills a freshly created table (the rebuild IS the backfill —
+	// one whole-table pass either way), and after a restart it caps staleness at
+	// one boot instead of boot + interval. One ~4.5 s scan per boot.
+	var lastRawTypes time.Time
 	failures := failureTracker{window: materializerMaxFailureWindow}
 	triedSessionRecycle := false
 	for {
@@ -153,11 +175,12 @@ func (r *Runner) Run(ctx context.Context) error {
 			failures.record(true, time.Now()) // any success clears the failure streak
 			triedSessionRecycle = false       // a healthy pass proves the session pool recovered
 			if processed > 0 {
-				// Still draining. signals_latest is maintained INCREMENTALLY at commit
-				// (#5b), so FlushRollup here only recomputes the events_latest rollup and
-				// any backfill-dirtied signal subjects — cheap in steady state. Interval-
-				// gated so a long catch-up doesn't stall the drain (backfill defers to the
-				// single catch-up flush so the drain runs flat-out).
+				// Still draining. signals_latest is maintained by the daily refresh
+				// (dq#55), so FlushRollup here only recomputes the events_latest rollup
+				// (signal subjects are dirtied solely in backfill mode) — cheap in steady
+				// state. Interval-gated so a long catch-up doesn't stall the drain
+				// (backfill defers to the single catch-up flush so the drain runs
+				// flat-out).
 				if !r.cfg.BackfillMode {
 					r.maybeFlushRollup(ctx, &lastRollup)
 				}
@@ -166,18 +189,37 @@ func (r *Runner) Run(ctx context.Context) error {
 				// skipping the (interval-gated) prune here silently stopped
 				// retention for as long as the backlog persisted.
 				r.maybePrune(ctx, &lastPrune)
+				// raw_types_latest reads raw_events, not the decoded tables, so it
+				// is independent of decode progress — keep its interval honored
+				// through a long drain like the prune (one bounded scan per interval).
+				r.maybeRefreshRawTypes(ctx, &lastRawTypes)
 				continue // drain the backlog without waiting
 			}
-			// Caught up: the decode backlog is drained, so flush the decoupled rollup
-			// for every subject touched since the last flush. Subject-scoped, chunked
-			// per bucket and off the commit, so it can't OOM the writer or stall decode.
-			r.flushRollup(ctx)
-			lastRollup = time.Now()
+			// Caught up: flush the decoupled rollup for every subject touched since
+			// the last flush. Subject-scoped, chunked per bucket and off the commit,
+			// so it can't OOM the writer or stall decode. Interval-gated exactly like
+			// the mid-drain path: at low volume the decoder is caught up on nearly
+			// every poll, so an UNCONDITIONAL flush here recomputed events_latest every
+			// PollInterval (15s) regardless of RollupInterval — churning ~256 tiny
+			// files per flush into the 256-way-partitioned rollup tables. Honoring
+			// RollupInterval here makes MATERIALIZER_ROLLUP_INTERVAL actually govern
+			// the steady-state cadence (signals_latest is the daily refresh's job, so
+			// this flush is a no-op for it).
+			r.maybeFlushRollup(ctx, &lastRollup)
+			// The daily rollup refresh (dq#55) runs only from the caught-up
+			// branch: "caught up" is the settled-cursor condition its boundary
+			// math assumes (everything that has arrived is committed), and it
+			// keeps the O(day-partition) fold off the mid-drain path. Due at
+			// most once per UTC day; a no-op otherwise.
+			if err := r.lake.MaybeDailyRollupRefresh(ctx); err != nil && ctx.Err() == nil {
+				r.log.Error().Err(err).Msg("daily rollup refresh failed; will retry next caught-up pass")
+			}
 		}
 		// The decoded tables (lake.signals/events) are merged + expired by din's
 		// catalog-wide maintenance (one maintenance process per catalog), so dq
 		// runs none — it only enforces the optional decoded-row retention.
 		r.maybePrune(ctx, &lastPrune)
+		r.maybeRefreshRawTypes(ctx, &lastRawTypes)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -226,6 +268,22 @@ func (r *Runner) maybeFlushRollup(ctx context.Context, last *time.Time) {
 	}
 	*last = time.Now()
 	r.flushRollup(ctx)
+}
+
+// maybeRefreshRawTypes rebuilds lake.raw_types_latest at most once per
+// RawTypesInterval (dq#40), logging (not propagating) a failure: the base table
+// stays durable, the read path falls back to the scan while the rollup is
+// missing/empty, and the rebuild self-heals at the next interval, so a
+// transient failure must not wedge the decode loop.
+func (r *Runner) maybeRefreshRawTypes(ctx context.Context, last *time.Time) {
+	if time.Since(*last) < r.cfg.RawTypesInterval {
+		return
+	}
+	*last = time.Now()
+	if err := r.lake.RecomputeRawTypesRollup(ctx); err != nil && ctx.Err() == nil {
+		rawTypesRefreshErrorsTotal.Inc()
+		r.log.Error().Err(err).Msg("raw_types_latest rebuild failed; type summaries serve stale (or fall back to the scan) until the next interval")
+	}
 }
 
 // pruneInterval is how often the ducklake path enforces DecodedRetention.
@@ -404,10 +462,14 @@ type decodedBatch struct {
 }
 
 // isVehicleSignalMessage mirrors dis signalconvert: only ERC-721 vehicle
-// subjects on the configured chain decode to signals. Disabled when no
-// vehicle contract is configured.
+// subjects on the configured chain decode to signals, along with did:dimo
+// vehicles, which din admits only from a source holding a write grant for
+// them. Disabled when no vehicle contract is configured.
 func (r *Runner) isVehicleSignalMessage(rawEvent *cloudevent.RawEvent) bool {
 	if r.cfg.VehicleNFTAddress == (common.Address{}) {
+		return true
+	}
+	if strings.HasPrefix(rawEvent.Subject, "did:dimo:") {
 		return true
 	}
 	did, err := cloudevent.DecodeERC721DID(rawEvent.Subject)

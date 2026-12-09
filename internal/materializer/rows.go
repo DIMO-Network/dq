@@ -65,9 +65,13 @@ type EventRow struct {
 // documents that a GenericWriter "always writes rows in the order they were seen,
 // no reordering is performed" (only SortingWriter[T] reorders). The old
 // SortingWriterConfig therefore did NO sorting; it was a misleading no-op on the
-// hot path, dropped here (M7). The lake's declared sort order is DuckLake's
-// `ALTER TABLE … SET SORTED BY`, applied when these rows are read back and
-// INSERTed — the temp parquet's own metadata never reaches the lake.
+// hot path, dropped here (M7). The lake's declared sort order is the
+// `SORTED BY (subject, "timestamp")` in the table's CREATE (setupStatements),
+// which DuckLake applies when these rows are read back and INSERTed — the temp
+// parquet's own metadata never reaches the lake. This pre-sort alone keeps a batch
+// subject-major, but within a subject it orders by name first, so (subject,
+// timestamp) order in the lake's files comes from SORTED BY
+// (tests/ducklake_sort_order_test.go pins it).
 func writeSignalParquet(rows []SignalRow) ([]byte, error) {
 	slices.SortFunc(rows, func(a, b SignalRow) int {
 		return cmp.Or(

@@ -37,6 +37,16 @@ type Config struct {
 	TempDirectory string `yaml:"DUCKDB_TEMP_DIRECTORY"`
 	// MaxConns caps sql.DB open connections. Zero means DefaultMaxConns.
 	MaxConns int `yaml:"DUCKDB_MAX_CONNS"`
+	// ProfileReads turns on DuckDB per-query profiling for lake reads, which
+	// backs dq_lake_rows_scanned / dq_lake_files_read (see read_probe.go). It
+	// costs a connection checkout held for each read's lifetime plus DuckDB's
+	// own profiling overhead, so it is an investigation switch to flip for a
+	// window — not steady-state instrumentation. Default off.
+	ProfileReads bool `yaml:"DUCKDB_PROFILE_READS"`
+	// SlowReadThreshold is the duration above which a lake read emits a
+	// slow-read log line. Zero means DefaultSlowReadThreshold; negative
+	// disables the log.
+	SlowReadThreshold time.Duration `yaml:"DUCKDB_SLOW_READ_THRESHOLD"`
 	// MetricsPoolLabel names this service's connection pool in the
 	// dq_db_pool_* stats (H4). A materializer pod runs two services (query
 	// backend + decode loop), so pools are labeled, not separate metric
@@ -73,6 +83,11 @@ type Config struct {
 	// DataPath is where DuckLake writes parquet data files: an s3:// prefix
 	// in prod, a local directory in tests.
 	DataPath string `yaml:"DUCKLAKE_DATA_PATH"`
+	// DuckLakeVersion is the DuckLake catalog format version requested on every
+	// ATTACH; empty means DefaultDuckLakeVersion. See DefaultDuckLakeVersion for
+	// why it is pinned and when to change it. The catalog is shared with din, so
+	// din must stay able to attach whatever version this names.
+	DuckLakeVersion string `yaml:"DUCKLAKE_VERSION"`
 	// Encrypted attaches the catalog ENCRYPTED. Only a writable (non-read-only)
 	// attach carries it — the materializer — so it can't create a plaintext
 	// catalog din would reject, while read-only query pods read the existing
@@ -98,6 +113,15 @@ type Config struct {
 	// RTreeIndexScanOptimizer hooks the planner and crashes (INTERNAL Error) on the
 	// materializer's DuckLake delta read, so the materializer leaves this false.
 	LoadSpatial bool `yaml:"DUCKDB_LOAD_SPATIAL"`
+
+	// PoisonRecovery enables the query-pool port of the materializer's
+	// two-strike ducklake poison recovery (#21): aborted catalog sessions
+	// (din maintenance flushing inlined data under an in-flight read) recycle
+	// the idle pool; instance-level poison exits the process so the pod
+	// supervisor restarts it. Query/read services only — the materializer's
+	// decode loop carries its own calibrated recovery (1736873) and must not
+	// stack a second one. Role-wired (backend.go), not operator-set.
+	PoisonRecovery bool `yaml:"-"`
 }
 
 // effectiveCatalogDSN is the catalog DSN this role connects to: the read

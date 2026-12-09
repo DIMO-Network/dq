@@ -68,6 +68,9 @@ func TestDuckLake_SourceFilterLookbackBoundsFallbacks(t *testing.T) {
 	assert.Equal(t, uint64(2), sums[0].NumberOfSignals, "lookback 0 must disable the floor")
 
 	// No source filter: rollup path, unaffected by the lookback (full history).
+	// Since dq#55 the daily refresh is the rollup's only writer, so run it over
+	// a boundary past both rows first.
+	refreshRollup(t, ctx, mat, time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1))
 	sums, err = bounded.GetSignalSummaries(ctx, subject, nil)
 	require.NoError(t, err)
 	require.Len(t, sums, 1)

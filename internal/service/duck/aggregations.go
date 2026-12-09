@@ -43,6 +43,9 @@ func (q *Queries) GetAggregatedSignals(ctx context.Context, subject string, aggA
 	if aggArgs.Interval <= 0 {
 		return nil, errors.New("aggregation interval must be positive")
 	}
+	// After the arg guards: only observations that reach the lake belong in the
+	// histogram (an empty-arg or invalid-interval return is a validation no-op).
+	defer observeLakeRead("signalsRange", time.Now())
 
 	signals := []*qtypes.AggSignal{}
 
@@ -65,8 +68,12 @@ func (q *Queries) GetAggregatedSignals(ctx context.Context, subject string, aggA
 	conds = append(conds, perSignal)
 	args = append(args, perSignalArgs...)
 
+	// The requested names go INSIDE the dedup subquery as well as into the join
+	// (aggNames / LakeSignalsDeduped): the join alone cannot prune the scan or
+	// shrink the dedup window's input.
+	names := aggNames(aggArgs.FloatArgs, aggArgs.StringArgs, aggArgs.LocationArgs)
 	inner := "SELECT " + signalSrcColumns +
-		" FROM " + LakeSignalsDeduped(subject, srcCond) + " AS s JOIN " + aggValuesTable(aggArgs.FloatArgs, aggArgs.StringArgs, aggArgs.LocationArgs) +
+		" FROM " + LakeSignalsDeduped(subject, srcCond, names...) + " AS s JOIN " + aggValuesTable(aggArgs.FloatArgs, aggArgs.StringArgs, aggArgs.LocationArgs) +
 		" ON s.name = agg_table.name WHERE " + strings.Join(conds, " AND ")
 
 	originUs := aggArgs.FromTS.UnixMicro()
@@ -89,7 +96,7 @@ func (q *Queries) GetAggregatedSignals(ctx context.Context, subject string, aggA
 		" GROUP BY group_timestamp, signal_type, signal_index" +
 		" ORDER BY group_timestamp ASC, signal_type ASC, signal_index ASC"
 
-	rows, err := q.svc.db.QueryContext(ctx, stmt, args...)
+	rows, err := q.svc.queryLake(ctx, "signalsRange", stmt, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed querying duckdb for aggregated signals: %w", err)
 	}
@@ -125,13 +132,14 @@ func (q *Queries) GetAggregatedSignalsForRanges(ctx context.Context, subject str
 	if len(floatArgs) == 0 && len(locationArgs) == 0 {
 		return []*qtypes.AggSignalForRange{}, nil
 	}
+	defer observeLakeRead("signalsRanges", time.Now())
 
 	result := []*qtypes.AggSignalForRange{}
 
 	// subject_bucket pruning lives inside LakeSignalsDeduped (B1). No source filter
 	// on this path (Item 1: pass "" so the canonical dedup is unchanged).
 	inner := "SELECT " + segmentIndexCaseSQL("s.timestamp", ranges) + " AS seg_idx, " + signalSrcColumns +
-		" FROM " + LakeSignalsDeduped(subject, "") + " AS s JOIN " + aggValuesTable(floatArgs, nil, locationArgs) +
+		" FROM " + LakeSignalsDeduped(subject, "", aggNames(floatArgs, nil, locationArgs)...) + " AS s JOIN " + aggValuesTable(floatArgs, nil, locationArgs) +
 		" ON s.name = agg_table.name" +
 		" WHERE s.subject = ?" +
 		" AND s.timestamp >= " + tsMicroLiteral(globalFrom) +
@@ -151,7 +159,7 @@ func (q *Queries) GetAggregatedSignalsForRanges(ctx context.Context, subject str
 		" GROUP BY seg_idx, signal_type, signal_index" +
 		" ORDER BY seg_idx ASC, signal_type ASC, signal_index ASC"
 
-	rows, err := q.svc.db.QueryContext(ctx, stmt, subject)
+	rows, err := q.svc.queryLake(ctx, "signalsRanges", stmt, subject)
 	if err != nil {
 		return nil, fmt.Errorf("failed querying duckdb for batch agg: %w", err)
 	}
@@ -239,6 +247,24 @@ func aggValuesTable(floatArgs []model.FloatSignalArgs, stringArgs []model.String
 		entries = append(entries, fmt.Sprintf("(%d, %d, %s)", qtypes.LocType, i, sqlString(a.Name)))
 	}
 	return "(VALUES " + strings.Join(entries, ", ") + ") AS agg_table(signal_type, signal_index, name)"
+}
+
+// aggNames is the set of signal names aggValuesTable joins on, in the same
+// order. It feeds LakeSignalsDeduped's name restriction, so the two MUST stay in
+// lockstep: a name in the join but missing here would be filtered out before the
+// join ever saw it and its aggregation would silently return no rows.
+func aggNames(floatArgs []model.FloatSignalArgs, stringArgs []model.StringSignalArgs, locationArgs []model.LocationSignalArgs) []string {
+	names := make([]string, 0, len(floatArgs)+len(stringArgs)+len(locationArgs))
+	for _, a := range floatArgs {
+		names = append(names, a.Name)
+	}
+	for _, a := range stringArgs {
+		names = append(names, a.Name)
+	}
+	for _, a := range locationArgs {
+		names = append(names, a.Name)
+	}
+	return names
 }
 
 // perSignalFilterSQL builds the per-signal value-filter block:

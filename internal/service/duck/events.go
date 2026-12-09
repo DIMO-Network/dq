@@ -39,6 +39,7 @@ func ClampEventLimit(limit *int) int {
 // (lake.events). limit<=0 applies DefaultEventQueryLimit — the query is never
 // unbounded (see the const doc above).
 func (q *Queries) GetEvents(ctx context.Context, subject string, from, to time.Time, filter *model.EventFilter, limit int) ([]*vss.Event, error) {
+	defer observeLakeRead("events", time.Now())
 	events := []*vss.Event{}
 	if limit <= 0 {
 		limit = DefaultEventQueryLimit
@@ -60,7 +61,7 @@ func (q *Queries) GetEvents(ctx context.Context, subject string, from, to time.T
 	stmt := "SELECT name, source, timestamp, duration_ns, metadata, CAST(to_json(tags) AS VARCHAR) FROM " + LakeEventsDeduped(subject) +
 		" WHERE " + strings.Join(conds, " AND ") + " ORDER BY timestamp DESC LIMIT " + fmt.Sprintf("%d", limit)
 
-	rows, err := q.svc.db.QueryContext(ctx, stmt, args...)
+	rows, err := q.svc.queryLake(ctx, "events", stmt, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed querying duckdb for events: %w", err)
 	}
@@ -88,6 +89,7 @@ func (q *Queries) GetEvents(ctx context.Context, subject string, from, to time.T
 // GetEventCounts returns event counts by name for a subject in [from, to).
 // If eventNames is non-empty only those names are counted.
 func (q *Queries) GetEventCounts(ctx context.Context, subject string, from, to time.Time, eventNames []string) ([]*qtypes.EventCount, error) {
+	defer observeLakeRead("eventCounts", time.Now())
 	var result []*qtypes.EventCount
 
 	conds := []string{
@@ -106,7 +108,7 @@ func (q *Queries) GetEventCounts(ctx context.Context, subject string, from, to t
 	stmt := "SELECT name, CAST(count(*) AS BIGINT) AS count FROM " + LakeEventsDeduped(subject) +
 		" WHERE " + strings.Join(conds, " AND ") + " GROUP BY name ORDER BY name"
 
-	rows, err := q.svc.db.QueryContext(ctx, stmt, args...)
+	rows, err := q.svc.queryLake(ctx, "eventCounts", stmt, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed querying duckdb for event counts: %w", err)
 	}
@@ -132,6 +134,7 @@ func (q *Queries) GetEventCountsForRanges(ctx context.Context, subject string, r
 	if len(ranges) == 0 {
 		return nil, nil
 	}
+	defer observeLakeRead("eventCountsRanges", time.Now())
 	globalFrom, globalTo := ranges[0].From, ranges[0].To
 	for _, r := range ranges[1:] {
 		if r.From.Before(globalFrom) {
@@ -157,7 +160,7 @@ func (q *Queries) GetEventCountsForRanges(ctx context.Context, subject string, r
 	stmt := "SELECT CAST(seg_idx AS BIGINT), name, CAST(count(*) AS BIGINT) AS count FROM (" + inner + ")" +
 		" WHERE seg_idx >= 0 GROUP BY seg_idx, name ORDER BY seg_idx, name"
 
-	rows, err := q.svc.db.QueryContext(ctx, stmt, args...)
+	rows, err := q.svc.queryLake(ctx, "eventCountsRanges", stmt, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed querying duckdb for event counts by range: %w", err)
 	}
@@ -180,6 +183,10 @@ func (q *Queries) GetEventCountsForRanges(ctx context.Context, subject string, r
 // subject over all time. It serves from the events_latest rollup (finding #5a) —
 // O(distinct-names) instead of a full-history GROUP BY over lake.events per request —
 // falling back to the base scan until the rollup table exists (getEventSummariesLake).
+// Timing lives in the two leaf paths (eventSummariesRollup / eventSummariesScan)
+// rather than here: an O(distinct-names) rollup read and a full-history scan are
+// different queries, and one request can do both (the empty-rollup fallback
+// below), so a single op here would be a blend of the two plus their sum.
 func (q *Queries) GetEventSummaries(ctx context.Context, subject string) ([]*qtypes.EventSummary, error) {
 	if q.eventsRollupAvailable(ctx) {
 		summaries, err := q.getEventSummariesRollup(ctx, subject)
@@ -206,29 +213,31 @@ func (q *Queries) GetEventSummaries(ctx context.Context, subject string) ([]*qty
 // table. This scans every event date partition for the subject (pruned to one bucket
 // via LakeEventsDeduped). It is the pre-rollup path, kept as the fallback.
 func (q *Queries) getEventSummariesLake(ctx context.Context, subject string) ([]*qtypes.EventSummary, error) {
+	defer observeLakeRead("eventSummariesScan", time.Now())
 	stmt := "SELECT name, CAST(count(*) AS UBIGINT) AS count, min(timestamp) AS first_seen, max(timestamp) AS last_seen FROM " + LakeEventsDeduped(subject) +
 		// All-time scan still prunes to one bucket: subject_bucket lives inside LakeEventsDeduped (B1).
 		" WHERE subject = ? GROUP BY name ORDER BY name"
-	return q.scanEventSummaries(ctx, stmt, subject)
+	return q.scanEventSummaries(ctx, "eventSummariesScan", stmt, subject)
 }
 
 // getEventSummariesRollup serves the summaries from lake.events_latest: each stored
 // row is already the per-(subject,name) count + first/last seen the base GROUP BY
 // would produce, by construction (eventRollupSelectSQL mirrors getEventSummariesLake).
 func (q *Queries) getEventSummariesRollup(ctx context.Context, subject string) ([]*qtypes.EventSummary, error) {
+	defer observeLakeRead("eventSummariesRollup", time.Now())
 	stmt := fmt.Sprintf(
 		`SELECT name, CAST(count AS UBIGINT) AS count, first_seen, last_seen
 		 FROM lake.events_latest WHERE subject = ? AND %s ORDER BY name`,
 		subjectBucketPredicate("", subject))
-	return q.scanEventSummaries(ctx, stmt, subject)
+	return q.scanEventSummaries(ctx, "eventSummariesRollup", stmt, subject)
 }
 
 // scanEventSummaries runs an event-summary query (name, count, first_seen, last_seen)
 // and scans the rows, normalizing timestamps to UTC. The column order is shared by
 // the lake and rollup queries, so it lives in one place.
-func (q *Queries) scanEventSummaries(ctx context.Context, stmt, subject string) ([]*qtypes.EventSummary, error) {
+func (q *Queries) scanEventSummaries(ctx context.Context, op, stmt, subject string) ([]*qtypes.EventSummary, error) {
 	var result []*qtypes.EventSummary
-	rows, err := q.svc.db.QueryContext(ctx, stmt, subject)
+	rows, err := q.svc.queryLake(ctx, op, stmt, subject)
 	if err != nil {
 		return nil, fmt.Errorf("failed querying duckdb for event summaries: %w", err)
 	}

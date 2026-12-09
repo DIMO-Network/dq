@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/DIMO-Network/cloudevent"
 	"github.com/DIMO-Network/dq/internal/graph/model"
+	"github.com/DIMO-Network/dq/internal/latestkv"
+	"github.com/rs/zerolog"
 )
 
 // Queries answers the signal/latest/summary/event queries served by the query
@@ -40,6 +43,34 @@ type Queries struct {
 	// any active vehicle; full-history reads remain available through the
 	// explicitly-windowed signal/event range queries. 0 disables the floor.
 	sourceFilterLookback time.Duration
+
+	// kvStore/kvMode/kvLog wire the NATS KV signals-latest cache into
+	// GetLatestSignals (WithLatestKV; kv_latest.go). nil/off = DuckLake only.
+	kvStore *latestkv.Store
+	kvMode  KVReadMode
+	kvLog   zerolog.Logger
+
+	// kvCoverage/kvNegMode gate answering a cache MISS as an authoritative "no
+	// data" instead of falling back to the rollup (WithLatestKVNegative; dq#42).
+	// A nil watcher or mode off keeps every miss on the DuckLake fallback.
+	kvCoverage *latestkv.CoverageWatcher
+	kvNegMode  KVNegativeMode
+
+	// kvExtMode extends KV serving to allLatest and availableSignals (dq#55
+	// step 3; WithLatestKVExtended). Independent of kvMode so the new paths get
+	// their own off → shadow → serve rollout ladder without touching the
+	// already-proven signalsLatest serving.
+	kvExtMode KVReadMode
+
+	// dailyServing marks that lake.signals_latest is maintained by the DAILY
+	// watermarked refresh (dq#55 step 4) rather than the per-pass fold, so
+	// summaries must union the rollup with the signals tail since the watermark
+	// to stay exact (WithDailyServingRollup; lake_rollup_union.go). The cached
+	// watermark refreshes on a short TTL — it changes once per UTC day.
+	dailyServing bool
+	wmMu         sync.Mutex
+	wmVal        time.Time
+	wmAt         time.Time
 }
 
 // DefaultSourceFilterLookback bounds source-filtered latest/summary fallbacks

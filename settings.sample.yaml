@@ -16,6 +16,11 @@ MAX_CONCURRENT_REQUESTS: 0
 # a local catalog-file path for single-node dev.
 DUCKLAKE_CATALOG_DSN: ""
 DUCKLAKE_DATA_PATH: ""
+# Catalog format version requested on ATTACH: "1.0" or "1.1" (boot fails on
+# anything else; empty means "1.0"). Keep "1.0" while din on DuckDB 1.5 shares the
+# catalog. This protects a Postgres catalog only: a local catalog FILE that dq on
+# DuckDB 2.0 has written to is no longer usable by DuckDB 1.5 (see README).
+DUCKLAKE_VERSION: "1.0"
 # Read-only reader role: attach the catalog (+ an optional read replica)
 # read-only. Leave false + empty on the materializer/writer.
 DUCKLAKE_READ_ONLY: false
@@ -28,6 +33,11 @@ DUCKDB_MAX_CONNS: 0
 DUCKDB_EXTENSION_DIR: ""
 DUCKDB_TEMP_DIRECTORY: ""
 DUCKDB_S3_ENDPOINT: ""
+# Query fleet: how far back a source-filtered latest/availableSignals/dataSummary/
+# snapshot read scans (those bypass the signals_latest rollup). A Go duration —
+# no day unit, so 90 days is 2160h. Empty = 2160h; "0" disables the floor
+# (full-history scans).
+SOURCE_FILTER_LOOKBACK: ""
 
 # Materializer (post-fact decode loop: din raw_events -> decoded lake tables).
 # Enable on exactly one single-writer replica.
@@ -36,23 +46,89 @@ MATERIALIZER_POLL_INTERVAL: 15s
 MATERIALIZER_WORKERS: 0
 # Rollup flush cadence during a continuous drain; empty = poll interval (B2).
 MATERIALIZER_ROLLUP_INTERVAL: ''
+# How often lake.raw_types_latest (the availableCloudEventTypes rollup, dq#40)
+# is fully rebuilt — one whole-table raw_events pass per rebuild. Empty = 15m.
+MATERIALIZER_RAW_TYPES_INTERVAL: ''
 # Backfill tuning for a large one-time catch-up (initial load / long downtime):
 # skips the cross-batch dedup anti-join and flushes signals_latest once on
 # catch-up. Set for the initial backfill, then unset for steady state.
 MATERIALIZER_BACKFILL_MODE: false
 # Read only to REJECT sharding (> 1 is refused — single writer only).
 MATERIALIZER_SHARD_COUNT: 1
+# Daily signals_latest refresh (dq#55): off | on, default on (empty means on).
+# on: the once-daily watermarked refresh is THE maintainer of
+# lake.signals_latest (the per-pass fold was removed in step 5). off leaves
+# the rollup unmaintained — tests/one-off ops only, warned at boot. The
+# retired shadow mode is invalid; shadow-era configs must move to on (a
+# leftover lake.signals_latest_daily is promoted automatically at first
+# boot). Pair on with LAKE_ROLLUP_DAILY_SERVING=true on the query fleet.
+MATERIALIZER_DAILY_ROLLUP_MODE: 'on'
+# How long after UTC midnight the daily refresh waits (cursor settle +
+# straggler margin). Empty = 3h30m, the traffic trough.
+MATERIALIZER_DAILY_ROLLUP_DELAY: ''
+# Extended KV serving for allLatest + availableSignals (dq#55 step 3):
+# off | shadow | serve, dark-launched independently of LATEST_KV_READ_MODE
+# (which must not be off when this is set). Query fleet only.
+LATEST_KV_READ_MODE_EXTENDED: 'off'
+# True whenever the materializer runs MATERIALIZER_DAILY_ROLLUP_MODE=on (the
+# default): summaries then serve the exact (rollup ∪ tail) union — a plain
+# rollup read under-counts the post-watermark tail. Query fleet.
+LAKE_ROLLUP_DAILY_SERVING: true
 # Decoded-row retention (Go duration, e.g. 8760h); empty disables pruning.
 LAKE_DECODED_RETENTION: ""
 # Rebuild signals_latest from full base on boot (disaster recovery only; O(history)).
 LAKE_REBUILD_ROLLUP_ON_BOOT: false
 
+# signals-latest NATS KV cache (write side; materializer-only). When enabled the
+# materializer folds every decoded signal batch into the KV bucket so
+# signalsLatest can be served without per-query DuckLake planning. Best-effort:
+# a NATS outage means a staler cache, never a blocked decode.
+NATS_URL: ""
+LATEST_KV_WRITE_ENABLED: false
+# Bucket name; empty = "signals-latest". Writer and reader must agree.
+LATEST_KV_BUCKET: ""
+# Query-fleet read mode for the cache: off | shadow (serve from the rollup but
+# compare against the cache and count dq_lake_latest_kv_shadow_total) | serve
+# (answer from the cache, rollup fallback on miss/error). Needs NATS_URL.
+LATEST_KV_READ_MODE: off
+# Re-run the lake.signals_latest -> KV bootstrap even though its completion
+# marker is present (repair after a sustained publish outage). One boot, then unset.
+LATEST_KV_FORCE_BOOTSTRAP: false
+# Materializer: assert that the bucket mirrors lake.signals_latest completely,
+# so query pods may answer a cache MISS as "no data" instead of paying a rollup
+# read that returns nothing. One small heartbeat write every 30s, plus a full
+# rollup->KV reconcile at boot when the previous writer did not exit cleanly.
+# Required for LATEST_KV_NEGATIVE to do anything.
+LATEST_KV_COVERAGE: false
+# Query fleet: what a cache MISS means. off | shadow (still read the rollup, but
+# count what answering "no data" would have gotten wrong —
+# dq_lake_latest_kv_false_negative_total must be zero before serve) | serve
+# (answer the miss directly). Requires LATEST_KV_READ_MODE=serve, and only takes
+# effect while the materializer's coverage assertion is live.
+LATEST_KV_NEGATIVE: off
+
 # Require a valid DIMO JWT on the fetch gRPC port. False admits a missing token
 # (invalid tokens are always rejected); pair with a NetworkPolicy until true.
 FETCH_GRPC_REQUIRE_JWT: false
 
+# did-directory to read vehicles' control state from (GET /:did/control, cached
+# 5s). A token whose grant era the vehicle has left (a sale, a revoke-since, a
+# tombstone) is refused with 401 token_stale. Empty disables the check.
+DIRECTORY_URL: ""
+# Refuse grants that carry no era (token_stale). Turn on only once every live
+# token was minted by a dauth that stamps eras (dq_token_era_missing_total at 0).
+REQUIRE_GRANT_ERA: false
+
 TOKEN_EXCHANGE_JWK_KEY_SET_URL: http://127.0.0.1:3050/keys
 TOKEN_EXCHANGE_ISSUER_URL: xpp
+# Audience an access token must carry; dauth mints "dq" by default.
+TOKEN_AUDIENCE: dq
+# Public origin for checking the DPoP proof htu behind a proxy; empty uses the request host.
+PUBLIC_BASE_URL: ""
+# Browser origins allowed to call /query (comma-separated, exactly as a browser
+# sends Origin), e.g. "https://login.dev.dimo.org,http://localhost:3000". dq then
+# answers their CORS preflights itself. Empty sends no CORS headers.
+CORS_ALLOWED_ORIGINS: ""
 
 # Bucket holding din's externalized (>inline-threshold) cloudevent blob payloads,
 # required for externalized-payload reads (the fetch path downloads/presigns blobs
@@ -65,7 +141,6 @@ S3_AWS_SECRET_ACCESS_KEY: ""
 # Leave empty for AWS. Mirror in DUCKDB_S3_ENDPOINT for the lake path.
 S3_ENDPOINT: ""
 
-IDENTITY_API_URL: ""
 
 # DIMO registry chain + NFT contracts for vendor-module DID construction.
 DIMO_REGISTRY_CHAIN_ID: 0

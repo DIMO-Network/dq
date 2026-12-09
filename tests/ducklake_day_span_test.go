@@ -67,12 +67,17 @@ func TestDuckLake_DaySpanSplitCrashBetweenPartsRecoversExactlyOnce(t *testing.T)
 	assert.Equal(t, 6, countSpeedRows(t, ctx, db, subject), "restart converges to exactly six rows")
 	assert.Positive(t, readCursor(t, ctx, db), "cursor advanced after the span completed")
 
-	// The incremental rollup fold ran per part and must agree with a full
-	// recompute: count == 6 distinct (subject,name,timestamp) rows.
+	// The rollup built over the split, replayed span must agree with a full
+	// recompute: count == 6 distinct (subject,name,timestamp) rows. Since dq#55
+	// the daily refresh is the rollup's only writer (the per-part incremental
+	// fold this once checked is gone), so run it over today's boundary, which
+	// covers every seeded day.
+	refreshRollup(t, ctx, mat2, time.Now().UTC().Truncate(24*time.Hour))
 	var rollupCount int
 	require.NoError(t, db.QueryRowContext(ctx,
 		"SELECT count FROM lake.signals_latest WHERE subject = ? AND name = 'speed'", subject).Scan(&rollupCount))
-	assert.Equal(t, 6, rollupCount, "per-part incremental fold must match a full recompute")
+	assert.Equal(t, 6, rollupCount, "the rollup over a split, crash-replayed span must count each reading once")
+	assertRollupMatchesOracle(t, ctx, db)
 }
 
 func TestDuckLake_DaySpanSplitCleanRun(t *testing.T) {

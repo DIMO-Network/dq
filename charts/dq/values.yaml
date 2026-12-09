@@ -29,9 +29,10 @@ prometheusRule:
   # query-only pods that legitimately emit no materializer metrics.
   materializerEnabled: false
 networkPolicy:
-  # The gRPC fetch service (GRPC_PORT) has no request-level authz — it returns
-  # any subject's data. Enable this policy and set grpcAllowedFrom to the known
-  # callers so an in-cluster foothold cannot read the gRPC fetch path; the
+  # Every gRPC fetch RPC (GRPC_PORT) fails closed without a token claim that
+  # holds the subject (internal/fetch/rpc/authz.go). This policy is a second
+  # layer: set grpcAllowedFrom to the known callers so an in-cluster foothold
+  # cannot even reach the gRPC fetch path; the
   # authenticated HTTP (GraphQL) and metrics ports stay open. Disabled by
   # default because enabling it with an empty allowlist denies all gRPC callers
   # (outage); configure grpcAllowedFrom with your caller set before enabling.
@@ -54,6 +55,12 @@ env:
   # service fatals on boot if empty). DUCKLAKE_DATA_PATH MUST match din's
   # LAKE_DATA_PATH (the same lake) and is immutable once the catalog exists.
   DUCKLAKE_DATA_PATH: s3://dimo-storage-dev/lake/
+  # DuckLake catalog format version dq attaches with: '1.0' or '1.1' (boot fails
+  # on anything else). The catalog is shared with din, and din on DuckDB 1.5
+  # attaches only 1.0 catalogs, so keep '1.0' until the catalog is migrated to
+  # 1.1 and din moves with it in the same change. Inherited by values-prod.yaml
+  # and values-materializer.yaml.
+  DUCKLAKE_VERSION: '1.0'
   # Externalized cloudevent payloads (large blobs) — dq presigns/downloads from
   # here. MUST equal din's BLOB_BUCKET (dimo-blob-storage-*), where din writes
   # them; the lake-data bucket (dimo-storage-*) holds parquet, not blobs.
@@ -66,12 +73,26 @@ env:
   # equal din's BLOB_ENCRYPTION_KEY or blob reads fail.
   LAKE_ENCRYPTION_ENABLED: 'false'
   # JWT auth (token-exchange) + identity-api for the cross-subject link check.
-  TOKEN_EXCHANGE_JWK_KEY_SET_URL: https://auth.dev.dimo.zone/keys
-  TOKEN_EXCHANGE_ISSUER_URL: https://auth.dev.dimo.zone
+  # dq accepts only dauth's /exchange tokens: the issuer is dauth's
+  # EXCHANGE_ISSUER and the keys are served beside it.
+  TOKEN_EXCHANGE_JWK_KEY_SET_URL: https://dauth.dev.dimo.zone/exchange/keys
+  TOKEN_EXCHANGE_ISSUER_URL: https://dauth.dev.dimo.zone/exchange
   IDENTITY_API_URL: https://identity-api.dev.dimo.zone/query
-  # The fetch gRPC port has no per-request authz. Leave false in dev (or set the
-  # NetworkPolicy); values-prod requires a JWT.
-  FETCH_GRPC_REQUIRE_JWT: 'false'
+  # Every fetch RPC fails closed without a token claim
+  # (internal/fetch/rpc/authz.go); this setting moves the refusal to the
+  # interceptor. Same as values-prod.
+  FETCH_GRPC_REQUIRE_JWT: 'true'
+  # Control state for the grant era check (401 token_stale once a car is
+  # sold), read in-cluster like dauth dev does, not through the public ingress.
+  # REQUIRE_GRANT_ERA stays false until dq_token_era_missing_total has not moved
+  # for longer than the longest token lifetime (2 hours).
+  DIRECTORY_URL: http://did-directory-dev:8080
+  REQUIRE_GRANT_ERA: 'false'
+  # How far back a source-filtered latest/availableSignals/dataSummary/snapshot
+  # read scans: those bypass the signals_latest rollup, so without a floor one
+  # filter{source} is a full-history scan. A Go duration (no day unit); 2160h is
+  # the built-in 90-day default, '0' disables the floor. Query fleet only.
+  SOURCE_FILTER_LOOKBACK: 2160h
   MATERIALIZER_ENABLED: 'false'
   MATERIALIZER_POLL_INTERVAL: 15s
   # DuckDB runtime sizing (CHD-20). memory_limit must be ~75% of the pod memory

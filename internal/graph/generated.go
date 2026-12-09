@@ -31,6 +31,8 @@ type Config = graphql.Config[ResolverRoot, DirectiveRoot, ComplexityRoot]
 
 type ResolverRoot interface {
 	CloudEvent() CloudEventResolver
+	CloudEventHeader() CloudEventHeaderResolver
+	LatestSignals() LatestSignalsResolver
 	Query() QueryResolver
 	SignalAggregations() SignalAggregationsResolver
 }
@@ -53,19 +55,23 @@ type ComplexityRoot struct {
 	}
 
 	CloudEventHeader struct {
-		DataContentType func(childComplexity int) int
-		DataSchema      func(childComplexity int) int
-		DataVersion     func(childComplexity int) int
-		ID              func(childComplexity int) int
-		Producer        func(childComplexity int) int
-		RawEventID      func(childComplexity int) int
-		Signature       func(childComplexity int) int
-		Source          func(childComplexity int) int
-		SpecVersion     func(childComplexity int) int
-		Subject         func(childComplexity int) int
-		Tags            func(childComplexity int) int
-		Time            func(childComplexity int) int
-		Type            func(childComplexity int) int
+		Arrivedat         func(childComplexity int) int
+		DataContentType   func(childComplexity int) int
+		DataSchema        func(childComplexity int) int
+		DataVersion       func(childComplexity int) int
+		Grant             func(childComplexity int) int
+		ID                func(childComplexity int) int
+		Producer          func(childComplexity int) int
+		Producersignature func(childComplexity int) int
+		RawEventID        func(childComplexity int) int
+		Signature         func(childComplexity int) int
+		Source            func(childComplexity int) int
+		Sourcesignature   func(childComplexity int) int
+		SpecVersion       func(childComplexity int) int
+		Subject           func(childComplexity int) int
+		Tags              func(childComplexity int) int
+		Time              func(childComplexity int) int
+		Type              func(childComplexity int) int
 	}
 
 	CloudEventTypeSummary struct {
@@ -121,6 +127,13 @@ type ComplexityRoot struct {
 		ValueString   func(childComplexity int) int
 	}
 
+	LatestSignals struct {
+		LastSeen func(childComplexity int) int
+		Location func(childComplexity int, name string) int
+		Number   func(childComplexity int, name string) int
+		String   func(childComplexity int, name string) int
+	}
+
 	Location struct {
 		Hdop      func(childComplexity int) int
 		Latitude  func(childComplexity int) int
@@ -135,6 +148,7 @@ type ComplexityRoot struct {
 		DataSummary              func(childComplexity int, subject string, filter *model.SignalFilter) int
 		Events                   func(childComplexity int, subject string, from time.Time, to time.Time, filter *model.EventFilter, limit *int) int
 		LatestCloudEvent         func(childComplexity int, subject string, filter *model.CloudEventFilter) int
+		LatestSignals            func(childComplexity int, subject string, filter *model.SignalFilter) int
 		Segments                 func(childComplexity int, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, limit *int, after *time.Time) int
 		Signals                  func(childComplexity int, subject string, interval string, from time.Time, to time.Time, filter *model.SignalFilter) int
 		SignalsLatest            func(childComplexity int, subject string, filter *model.SignalFilter) int
@@ -432,6 +446,17 @@ type CloudEventResolver interface {
 	Data(ctx context.Context, obj *CloudEventWrapper) (RawJSON, error)
 	DataBase64(ctx context.Context, obj *CloudEventWrapper) (*string, error)
 }
+type CloudEventHeaderResolver interface {
+	Sourcesignature(ctx context.Context, obj *cloudevent.CloudEventHeader) (*string, error)
+	Producersignature(ctx context.Context, obj *cloudevent.CloudEventHeader) (*string, error)
+	Arrivedat(ctx context.Context, obj *cloudevent.CloudEventHeader) (*time.Time, error)
+	Grant(ctx context.Context, obj *cloudevent.CloudEventHeader) (*string, error)
+}
+type LatestSignalsResolver interface {
+	Number(ctx context.Context, obj *model.LatestSignals, name string) (*model.SignalFloat, error)
+	String(ctx context.Context, obj *model.LatestSignals, name string) (*model.SignalString, error)
+	Location(ctx context.Context, obj *model.LatestSignals, name string) (*model.SignalLocation, error)
+}
 type QueryResolver interface {
 	Signals(ctx context.Context, subject string, interval string, from time.Time, to time.Time, filter *model.SignalFilter) ([]*model.SignalAggregations, error)
 	SignalsLatest(ctx context.Context, subject string, filter *model.SignalFilter) (*model.SignalCollection, error)
@@ -442,6 +467,7 @@ type QueryResolver interface {
 	CloudEvents(ctx context.Context, subject string, limit *int, filter *model.CloudEventFilter) ([]*CloudEventWrapper, error)
 	AvailableCloudEventTypes(ctx context.Context, subject string, filter *model.CloudEventFilter) ([]*model.CloudEventTypeSummary, error)
 	Events(ctx context.Context, subject string, from time.Time, to time.Time, filter *model.EventFilter, limit *int) ([]*model.Event, error)
+	LatestSignals(ctx context.Context, subject string, filter *model.SignalFilter) (*model.LatestSignals, error)
 	Segments(ctx context.Context, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, limit *int, after *time.Time) ([]*model.Segment, error)
 	DailyActivity(ctx context.Context, subject string, from time.Time, to time.Time, mechanism model.DetectionMechanism, config *model.SegmentConfig, signalRequests []*model.SegmentSignalRequest, eventRequests []*model.SegmentEventRequest, timezone *string) ([]*model.DailyActivity, error)
 }
@@ -604,6 +630,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.ComplexityRoot.CloudEvent.Header(childComplexity), true
 
+	case "CloudEventHeader.arrivedat":
+		if e.ComplexityRoot.CloudEventHeader.Arrivedat == nil {
+			break
+		}
+
+		return e.ComplexityRoot.CloudEventHeader.Arrivedat(childComplexity), true
 	case "CloudEventHeader.datacontenttype":
 		if e.ComplexityRoot.CloudEventHeader.DataContentType == nil {
 			break
@@ -622,6 +654,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.CloudEventHeader.DataVersion(childComplexity), true
+	case "CloudEventHeader.grant":
+		if e.ComplexityRoot.CloudEventHeader.Grant == nil {
+			break
+		}
+
+		return e.ComplexityRoot.CloudEventHeader.Grant(childComplexity), true
 	case "CloudEventHeader.id":
 		if e.ComplexityRoot.CloudEventHeader.ID == nil {
 			break
@@ -634,6 +672,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.CloudEventHeader.Producer(childComplexity), true
+	case "CloudEventHeader.producersignature":
+		if e.ComplexityRoot.CloudEventHeader.Producersignature == nil {
+			break
+		}
+
+		return e.ComplexityRoot.CloudEventHeader.Producersignature(childComplexity), true
 	case "CloudEventHeader.raweventid":
 		if e.ComplexityRoot.CloudEventHeader.RawEventID == nil {
 			break
@@ -652,6 +696,12 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.CloudEventHeader.Source(childComplexity), true
+	case "CloudEventHeader.sourcesignature":
+		if e.ComplexityRoot.CloudEventHeader.Sourcesignature == nil {
+			break
+		}
+
+		return e.ComplexityRoot.CloudEventHeader.Sourcesignature(childComplexity), true
 	case "CloudEventHeader.specversion":
 		if e.ComplexityRoot.CloudEventHeader.SpecVersion == nil {
 			break
@@ -882,6 +932,46 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 
 		return e.ComplexityRoot.LatestSignal.ValueString(childComplexity), true
 
+	case "LatestSignals.lastSeen":
+		if e.ComplexityRoot.LatestSignals.LastSeen == nil {
+			break
+		}
+
+		return e.ComplexityRoot.LatestSignals.LastSeen(childComplexity), true
+	case "LatestSignals.location":
+		if e.ComplexityRoot.LatestSignals.Location == nil {
+			break
+		}
+
+		args, err := ec.field_LatestSignals_location_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.LatestSignals.Location(childComplexity, args["name"].(string)), true
+	case "LatestSignals.number":
+		if e.ComplexityRoot.LatestSignals.Number == nil {
+			break
+		}
+
+		args, err := ec.field_LatestSignals_number_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.LatestSignals.Number(childComplexity, args["name"].(string)), true
+	case "LatestSignals.string":
+		if e.ComplexityRoot.LatestSignals.String == nil {
+			break
+		}
+
+		args, err := ec.field_LatestSignals_string_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.LatestSignals.String(childComplexity, args["name"].(string)), true
+
 	case "Location.hdop":
 		if e.ComplexityRoot.Location.Hdop == nil {
 			break
@@ -979,6 +1069,17 @@ func (e *executableSchema) Complexity(ctx context.Context, typeName, field strin
 		}
 
 		return e.ComplexityRoot.Query.LatestCloudEvent(childComplexity, args["subject"].(string), args["filter"].(*model.CloudEventFilter)), true
+	case "Query.latestSignals":
+		if e.ComplexityRoot.Query.LatestSignals == nil {
+			break
+		}
+
+		args, err := ec.field_Query_latestSignals_args(ctx, rawArgs)
+		if err != nil {
+			return 0, false
+		}
+
+		return e.ComplexityRoot.Query.LatestSignals(childComplexity, args["subject"].(string), args["filter"].(*model.SignalFilter)), true
 	case "Query.segments":
 		if e.ComplexityRoot.Query.Segments == nil {
 			break
@@ -3256,12 +3357,17 @@ directive @requiresOneOfPrivilege(
   privileges: [Privilege!]!
 ) on FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM
 
+"""
+Privilege names the ability a field needs, in the vocabulary model-garage's
+signal definitions use. Each value maps to an ability name in the access
+token (gqlgen.yml): non-location data is telemetry:read, location is
+location:precise (windows in the token say when, so there is no separate
+"current" privilege), approximate location is location:approximate and raw
+data is raw:read.
+"""
 enum Privilege {
   VEHICLE_NON_LOCATION_DATA
-  VEHICLE_COMMANDS
-  VEHICLE_CURRENT_LOCATION
   VEHICLE_ALL_TIME_LOCATION
-  VEHICLE_VIN_CREDENTIAL
   VEHICLE_APPROXIMATE_LOCATION
   VEHICLE_RAW_DATA
 }
@@ -3537,8 +3643,9 @@ SignalFilter holds the filter parameters for the signal querys.
 """
 input SignalFilter {
   """
-  Filter signals by source using an ethr DID.
-  Example: "did:ethr:137:0xcd445F4c6bDAD32b68a2939b912150Fe3C88803E"
+  Filter signals by source DID: a connection's ethr DID, such as
+  "did:ethr:137:0xcd445F4c6bDAD32b68a2939b912150Fe3C88803E", or the DID of a
+  source that writes under a grant, such as "did:web:relay.example".
   """
   source: String
 }
@@ -3727,6 +3834,20 @@ type CloudEventHeader {
   signature: String
   raweventid: String
   tags: [String!]!
+  """
+  The source's detached JWS over the header and data, for events a source
+  writes under a grant. Verifying it takes the event exactly as stored.
+  """
+  sourcesignature: String
+  """The producer's detached JWS, when the producer has a DID and signed."""
+  producersignature: String
+  """When din received a source's event; the grant was checked then."""
+  arrivedat: Time
+  """
+  The grant that let the source write the event. Empty when the source is
+  the vehicle's controller.
+  """
+  grant: String
 }
 
 """
@@ -3746,12 +3867,18 @@ input CloudEventFilter {
 
 extend type Query {
   """
-  Latest full cloud event matching the given subject DID and optional filter.
+  Latest full cloud event matching the given subject DID and optional filter,
+  or null when none does.
+
+  Needs raw:read for the subject, or documents:read when the filter names only
+  dimo.document.* types: a v2 car's details are its latest
+  dimo.document.thing.definition, which its controller reads with
+  filter: {type: "dimo.document.thing.definition"}.
   """
-  latestCloudEvent(subject: String!, filter: CloudEventFilter): CloudEvent!
+  latestCloudEvent(subject: String!, filter: CloudEventFilter): CloudEvent
     @mcpTool(
       name: "get_latest_cloud_event"
-      description: "Get the latest full CloudEvent (header + JSON payload) for a subject DID, optionally filtered. Returns dataUrl (presigned S3 link) for large binary payloads instead of inlining them."
+      description: "Get the latest full CloudEvent (header + JSON payload) for a subject DID, optionally filtered, or null when none matches. Returns dataUrl (presigned S3 link) for large binary payloads instead of inlining them."
       selection: "header { type source subject id time producer } data dataUrl"
     )
 
@@ -3843,6 +3970,62 @@ input EventFilter {
   source is the name of the source connection that created the event.
   """
   source: StringValueFilter
+}
+`, BuiltIn: false},
+	{Name: "../../schema/latest_signals.graphqls", Input: `extend type Query {
+  """
+  latestSignals returns the latest value of the signals selected by name.
+
+  Signals are selected with the number, string and location fields, each taking the
+  signal name as an argument, so every selection needs its own alias:
+
+      latestSignals(subject: "did:...") {
+        lastSeen
+        speed: number(name: "speed") { timestamp value }
+        gear: string(name: "powertrainTransmissionCurrentGear") { timestamp value }
+      }
+
+  Names are not validated against a signal catalog, and the accessor decides which
+  stored value is returned, not the signal's declared type.
+  """
+  latestSignals(subject: String!, filter: SignalFilter): LatestSignals
+    @requiresVehicleToken
+}
+
+"""
+The latest values of a vehicle's signals, selected by name.
+"""
+type LatestSignals {
+  """
+  The last time any signal was seen matching the filter.
+  """
+  lastSeen: Time
+
+  """
+  The latest numeric value stored for the named signal, or null if the signal has no data.
+  Signals that are not numeric report 0.
+  Required Privileges: those of the named signal. Names with no definition require
+  both VEHICLE_NON_LOCATION_DATA and VEHICLE_ALL_TIME_LOCATION.
+  """
+  number(name: String!): SignalFloat @goField(forceResolver: true)
+
+  """
+  The latest string value stored for the named signal, or null if the signal has no data.
+  Signals that are not strings report "".
+  Required Privileges: those of the named signal. Names with no definition require
+  both VEHICLE_NON_LOCATION_DATA and VEHICLE_ALL_TIME_LOCATION.
+  """
+  string(name: String!): SignalString @goField(forceResolver: true)
+
+  """
+  The latest location fix stored for the named signal, or null if the signal has no
+  fix. (0, 0) fixes are ignored. currentLocationApproximateCoordinates is accepted
+  and returns the center of the H3 resolution 6 cell containing the latest
+  currentLocationCoordinates fix.
+  Required Privileges: those of the named signal. Names with no definition require
+  both VEHICLE_NON_LOCATION_DATA and VEHICLE_ALL_TIME_LOCATION.
+  """
+  location(name: String!): SignalLocation @goField(forceResolver: true)
 }
 `, BuiltIn: false},
 	{Name: "../../schema/mcp.graphqls", Input: `directive @mcpTool(name: String!, description: String!, selection: String!, readOnly: Boolean = true) on FIELD_DEFINITION
@@ -5967,6 +6150,39 @@ func (ec *executionContext) dir_requiresOneOfPrivilege_args(ctx context.Context,
 	return args, nil
 }
 
+func (ec *executionContext) field_LatestSignals_location_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "name", ec.unmarshalNString2string)
+	if err != nil {
+		return nil, err
+	}
+	args["name"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_LatestSignals_number_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "name", ec.unmarshalNString2string)
+	if err != nil {
+		return nil, err
+	}
+	args["name"] = arg0
+	return args, nil
+}
+
+func (ec *executionContext) field_LatestSignals_string_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "name", ec.unmarshalNString2string)
+	if err != nil {
+		return nil, err
+	}
+	args["name"] = arg0
+	return args, nil
+}
+
 func (ec *executionContext) field_Query___type_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
 	var err error
 	args := map[string]any{}
@@ -6133,6 +6349,22 @@ func (ec *executionContext) field_Query_latestCloudEvent_args(ctx context.Contex
 	}
 	args["subject"] = arg0
 	arg1, err := graphql.ProcessArgField(ctx, rawArgs, "filter", ec.unmarshalOCloudEventFilter2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐCloudEventFilter)
+	if err != nil {
+		return nil, err
+	}
+	args["filter"] = arg1
+	return args, nil
+}
+
+func (ec *executionContext) field_Query_latestSignals_args(ctx context.Context, rawArgs map[string]any) (map[string]any, error) {
+	var err error
+	args := map[string]any{}
+	arg0, err := graphql.ProcessArgField(ctx, rawArgs, "subject", ec.unmarshalNString2string)
+	if err != nil {
+		return nil, err
+	}
+	args["subject"] = arg0
+	arg1, err := graphql.ProcessArgField(ctx, rawArgs, "filter", ec.unmarshalOSignalFilter2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐSignalFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -8193,6 +8425,14 @@ func (ec *executionContext) fieldContext_CloudEvent_header(_ context.Context, fi
 				return ec.fieldContext_CloudEventHeader_raweventid(ctx, field)
 			case "tags":
 				return ec.fieldContext_CloudEventHeader_tags(ctx, field)
+			case "sourcesignature":
+				return ec.fieldContext_CloudEventHeader_sourcesignature(ctx, field)
+			case "producersignature":
+				return ec.fieldContext_CloudEventHeader_producersignature(ctx, field)
+			case "arrivedat":
+				return ec.fieldContext_CloudEventHeader_arrivedat(ctx, field)
+			case "grant":
+				return ec.fieldContext_CloudEventHeader_grant(ctx, field)
 			}
 			return nil, fmt.Errorf("no field named %q was found under type CloudEventHeader", field.Name)
 		},
@@ -8657,6 +8897,122 @@ func (ec *executionContext) fieldContext_CloudEventHeader_tags(_ context.Context
 		Field:      field,
 		IsMethod:   false,
 		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _CloudEventHeader_sourcesignature(ctx context.Context, field graphql.CollectedField, obj *cloudevent.CloudEventHeader) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_CloudEventHeader_sourcesignature,
+		func(ctx context.Context) (any, error) {
+			return ec.Resolvers.CloudEventHeader().Sourcesignature(ctx, obj)
+		},
+		nil,
+		ec.marshalOString2ᚖstring,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_CloudEventHeader_sourcesignature(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "CloudEventHeader",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _CloudEventHeader_producersignature(ctx context.Context, field graphql.CollectedField, obj *cloudevent.CloudEventHeader) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_CloudEventHeader_producersignature,
+		func(ctx context.Context) (any, error) {
+			return ec.Resolvers.CloudEventHeader().Producersignature(ctx, obj)
+		},
+		nil,
+		ec.marshalOString2ᚖstring,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_CloudEventHeader_producersignature(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "CloudEventHeader",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type String does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _CloudEventHeader_arrivedat(ctx context.Context, field graphql.CollectedField, obj *cloudevent.CloudEventHeader) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_CloudEventHeader_arrivedat,
+		func(ctx context.Context) (any, error) {
+			return ec.Resolvers.CloudEventHeader().Arrivedat(ctx, obj)
+		},
+		nil,
+		ec.marshalOTime2ᚖtimeᚐTime,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_CloudEventHeader_arrivedat(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "CloudEventHeader",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _CloudEventHeader_grant(ctx context.Context, field graphql.CollectedField, obj *cloudevent.CloudEventHeader) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_CloudEventHeader_grant,
+		func(ctx context.Context) (any, error) {
+			return ec.Resolvers.CloudEventHeader().Grant(ctx, obj)
+		},
+		nil,
+		ec.marshalOString2ᚖstring,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_CloudEventHeader_grant(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "CloudEventHeader",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			return nil, errors.New("field of type String does not have child fields")
 		},
@@ -9646,6 +10002,176 @@ func (ec *executionContext) fieldContext_LatestSignal_valueLocation(_ context.Co
 	return fc, nil
 }
 
+func (ec *executionContext) _LatestSignals_lastSeen(ctx context.Context, field graphql.CollectedField, obj *model.LatestSignals) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_LatestSignals_lastSeen,
+		func(ctx context.Context) (any, error) {
+			return obj.LastSeen, nil
+		},
+		nil,
+		ec.marshalOTime2ᚖtimeᚐTime,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_LatestSignals_lastSeen(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "LatestSignals",
+		Field:      field,
+		IsMethod:   false,
+		IsResolver: false,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			return nil, errors.New("field of type Time does not have child fields")
+		},
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _LatestSignals_number(ctx context.Context, field graphql.CollectedField, obj *model.LatestSignals) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_LatestSignals_number,
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.LatestSignals().Number(ctx, obj, fc.Args["name"].(string))
+		},
+		nil,
+		ec.marshalOSignalFloat2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐSignalFloat,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_LatestSignals_number(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "LatestSignals",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "timestamp":
+				return ec.fieldContext_SignalFloat_timestamp(ctx, field)
+			case "value":
+				return ec.fieldContext_SignalFloat_value(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SignalFloat", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_LatestSignals_number_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _LatestSignals_string(ctx context.Context, field graphql.CollectedField, obj *model.LatestSignals) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_LatestSignals_string,
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.LatestSignals().String(ctx, obj, fc.Args["name"].(string))
+		},
+		nil,
+		ec.marshalOSignalString2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐSignalString,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_LatestSignals_string(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "LatestSignals",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "timestamp":
+				return ec.fieldContext_SignalString_timestamp(ctx, field)
+			case "value":
+				return ec.fieldContext_SignalString_value(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SignalString", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_LatestSignals_string_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _LatestSignals_location(ctx context.Context, field graphql.CollectedField, obj *model.LatestSignals) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_LatestSignals_location,
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.LatestSignals().Location(ctx, obj, fc.Args["name"].(string))
+		},
+		nil,
+		ec.marshalOSignalLocation2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐSignalLocation,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_LatestSignals_location(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "LatestSignals",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "timestamp":
+				return ec.fieldContext_SignalLocation_timestamp(ctx, field)
+			case "value":
+				return ec.fieldContext_SignalLocation_value(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type SignalLocation", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_LatestSignals_location_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
 func (ec *executionContext) _Location_latitude(ctx context.Context, field graphql.CollectedField, obj *model.Location) (ret graphql.Marshaler) {
 	return graphql.ResolveField(
 		ctx,
@@ -10510,9 +11036,9 @@ func (ec *executionContext) _Query_latestCloudEvent(ctx context.Context, field g
 			return ec.Resolvers.Query().LatestCloudEvent(ctx, fc.Args["subject"].(string), fc.Args["filter"].(*model.CloudEventFilter))
 		},
 		nil,
-		ec.marshalNCloudEvent2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapper,
+		ec.marshalOCloudEvent2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapper,
 		true,
-		true,
+		false,
 	)
 }
 
@@ -10724,6 +11250,70 @@ func (ec *executionContext) fieldContext_Query_events(ctx context.Context, field
 	}()
 	ctx = graphql.WithFieldContext(ctx, fc)
 	if fc.Args, err = ec.field_Query_events_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
+		ec.Error(ctx, err)
+		return fc, err
+	}
+	return fc, nil
+}
+
+func (ec *executionContext) _Query_latestSignals(ctx context.Context, field graphql.CollectedField) (ret graphql.Marshaler) {
+	return graphql.ResolveField(
+		ctx,
+		ec.OperationContext,
+		field,
+		ec.fieldContext_Query_latestSignals,
+		func(ctx context.Context) (any, error) {
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.Query().LatestSignals(ctx, fc.Args["subject"].(string), fc.Args["filter"].(*model.SignalFilter))
+		},
+		func(ctx context.Context, next graphql.Resolver) graphql.Resolver {
+			directive0 := next
+
+			directive1 := func(ctx context.Context) (any, error) {
+				if ec.Directives.RequiresVehicleToken == nil {
+					var zeroVal *model.LatestSignals
+					return zeroVal, errors.New("directive requiresVehicleToken is not implemented")
+				}
+				return ec.Directives.RequiresVehicleToken(ctx, nil, directive0)
+			}
+
+			next = directive1
+			return next
+		},
+		ec.marshalOLatestSignals2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐLatestSignals,
+		true,
+		false,
+	)
+}
+
+func (ec *executionContext) fieldContext_Query_latestSignals(ctx context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
+	fc = &graphql.FieldContext{
+		Object:     "Query",
+		Field:      field,
+		IsMethod:   true,
+		IsResolver: true,
+		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
+			switch field.Name {
+			case "lastSeen":
+				return ec.fieldContext_LatestSignals_lastSeen(ctx, field)
+			case "number":
+				return ec.fieldContext_LatestSignals_number(ctx, field)
+			case "string":
+				return ec.fieldContext_LatestSignals_string(ctx, field)
+			case "location":
+				return ec.fieldContext_LatestSignals_location(ctx, field)
+			}
+			return nil, fmt.Errorf("no field named %q was found under type LatestSignals", field.Name)
+		},
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = ec.Recover(ctx, r)
+			ec.Error(ctx, err)
+		}
+	}()
+	ctx = graphql.WithFieldContext(ctx, fc)
+	if fc.Args, err = ec.field_Query_latestSignals_args(ctx, field.ArgumentMap(ec.Variables)); err != nil {
 		ec.Error(ctx, err)
 		return fc, err
 	}
@@ -29539,32 +30129,32 @@ func (ec *executionContext) _CloudEventHeader(ctx context.Context, sel ast.Selec
 		case "specversion":
 			out.Values[i] = ec._CloudEventHeader_specversion(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
-				out.Invalids++
+				atomic.AddUint32(&out.Invalids, 1)
 			}
 		case "type":
 			out.Values[i] = ec._CloudEventHeader_type(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
-				out.Invalids++
+				atomic.AddUint32(&out.Invalids, 1)
 			}
 		case "source":
 			out.Values[i] = ec._CloudEventHeader_source(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
-				out.Invalids++
+				atomic.AddUint32(&out.Invalids, 1)
 			}
 		case "subject":
 			out.Values[i] = ec._CloudEventHeader_subject(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
-				out.Invalids++
+				atomic.AddUint32(&out.Invalids, 1)
 			}
 		case "id":
 			out.Values[i] = ec._CloudEventHeader_id(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
-				out.Invalids++
+				atomic.AddUint32(&out.Invalids, 1)
 			}
 		case "time":
 			out.Values[i] = ec._CloudEventHeader_time(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
-				out.Invalids++
+				atomic.AddUint32(&out.Invalids, 1)
 			}
 		case "datacontenttype":
 			out.Values[i] = ec._CloudEventHeader_datacontenttype(ctx, field, obj)
@@ -29575,7 +30165,7 @@ func (ec *executionContext) _CloudEventHeader(ctx context.Context, sel ast.Selec
 		case "producer":
 			out.Values[i] = ec._CloudEventHeader_producer(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
-				out.Invalids++
+				atomic.AddUint32(&out.Invalids, 1)
 			}
 		case "signature":
 			out.Values[i] = ec._CloudEventHeader_signature(ctx, field, obj)
@@ -29584,8 +30174,140 @@ func (ec *executionContext) _CloudEventHeader(ctx context.Context, sel ast.Selec
 		case "tags":
 			out.Values[i] = ec._CloudEventHeader_tags(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
-				out.Invalids++
+				atomic.AddUint32(&out.Invalids, 1)
 			}
+		case "sourcesignature":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._CloudEventHeader_sourcesignature(ctx, field, obj)
+				return res
+			}
+
+			if field.Deferrable != nil {
+				dfs, ok := deferred[field.Deferrable.Label]
+				di := 0
+				if ok {
+					dfs.AddField(field)
+					di = len(dfs.Values) - 1
+				} else {
+					dfs = graphql.NewFieldSet([]graphql.CollectedField{field})
+					deferred[field.Deferrable.Label] = dfs
+				}
+				dfs.Concurrently(di, func(ctx context.Context) graphql.Marshaler {
+					return innerFunc(ctx, dfs)
+				})
+
+				// don't run the out.Concurrently() call below
+				out.Values[i] = graphql.Null
+				continue
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+		case "producersignature":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._CloudEventHeader_producersignature(ctx, field, obj)
+				return res
+			}
+
+			if field.Deferrable != nil {
+				dfs, ok := deferred[field.Deferrable.Label]
+				di := 0
+				if ok {
+					dfs.AddField(field)
+					di = len(dfs.Values) - 1
+				} else {
+					dfs = graphql.NewFieldSet([]graphql.CollectedField{field})
+					deferred[field.Deferrable.Label] = dfs
+				}
+				dfs.Concurrently(di, func(ctx context.Context) graphql.Marshaler {
+					return innerFunc(ctx, dfs)
+				})
+
+				// don't run the out.Concurrently() call below
+				out.Values[i] = graphql.Null
+				continue
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+		case "arrivedat":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._CloudEventHeader_arrivedat(ctx, field, obj)
+				return res
+			}
+
+			if field.Deferrable != nil {
+				dfs, ok := deferred[field.Deferrable.Label]
+				di := 0
+				if ok {
+					dfs.AddField(field)
+					di = len(dfs.Values) - 1
+				} else {
+					dfs = graphql.NewFieldSet([]graphql.CollectedField{field})
+					deferred[field.Deferrable.Label] = dfs
+				}
+				dfs.Concurrently(di, func(ctx context.Context) graphql.Marshaler {
+					return innerFunc(ctx, dfs)
+				})
+
+				// don't run the out.Concurrently() call below
+				out.Values[i] = graphql.Null
+				continue
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+		case "grant":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._CloudEventHeader_grant(ctx, field, obj)
+				return res
+			}
+
+			if field.Deferrable != nil {
+				dfs, ok := deferred[field.Deferrable.Label]
+				di := 0
+				if ok {
+					dfs.AddField(field)
+					di = len(dfs.Values) - 1
+				} else {
+					dfs = graphql.NewFieldSet([]graphql.CollectedField{field})
+					deferred[field.Deferrable.Label] = dfs
+				}
+				dfs.Concurrently(di, func(ctx context.Context) graphql.Marshaler {
+					return innerFunc(ctx, dfs)
+				})
+
+				// don't run the out.Concurrently() call below
+				out.Values[i] = graphql.Null
+				continue
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
 		default:
 			panic("unknown field " + strconv.Quote(field.Name))
 		}
@@ -29989,6 +30711,141 @@ func (ec *executionContext) _LatestSignal(ctx context.Context, sel ast.Selection
 	return out
 }
 
+var latestSignalsImplementors = []string{"LatestSignals"}
+
+func (ec *executionContext) _LatestSignals(ctx context.Context, sel ast.SelectionSet, obj *model.LatestSignals) graphql.Marshaler {
+	fields := graphql.CollectFields(ec.OperationContext, sel, latestSignalsImplementors)
+
+	out := graphql.NewFieldSet(fields)
+	deferred := make(map[string]*graphql.FieldSet)
+	for i, field := range fields {
+		switch field.Name {
+		case "__typename":
+			out.Values[i] = graphql.MarshalString("LatestSignals")
+		case "lastSeen":
+			out.Values[i] = ec._LatestSignals_lastSeen(ctx, field, obj)
+		case "number":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._LatestSignals_number(ctx, field, obj)
+				return res
+			}
+
+			if field.Deferrable != nil {
+				dfs, ok := deferred[field.Deferrable.Label]
+				di := 0
+				if ok {
+					dfs.AddField(field)
+					di = len(dfs.Values) - 1
+				} else {
+					dfs = graphql.NewFieldSet([]graphql.CollectedField{field})
+					deferred[field.Deferrable.Label] = dfs
+				}
+				dfs.Concurrently(di, func(ctx context.Context) graphql.Marshaler {
+					return innerFunc(ctx, dfs)
+				})
+
+				// don't run the out.Concurrently() call below
+				out.Values[i] = graphql.Null
+				continue
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+		case "string":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._LatestSignals_string(ctx, field, obj)
+				return res
+			}
+
+			if field.Deferrable != nil {
+				dfs, ok := deferred[field.Deferrable.Label]
+				di := 0
+				if ok {
+					dfs.AddField(field)
+					di = len(dfs.Values) - 1
+				} else {
+					dfs = graphql.NewFieldSet([]graphql.CollectedField{field})
+					deferred[field.Deferrable.Label] = dfs
+				}
+				dfs.Concurrently(di, func(ctx context.Context) graphql.Marshaler {
+					return innerFunc(ctx, dfs)
+				})
+
+				// don't run the out.Concurrently() call below
+				out.Values[i] = graphql.Null
+				continue
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+		case "location":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._LatestSignals_location(ctx, field, obj)
+				return res
+			}
+
+			if field.Deferrable != nil {
+				dfs, ok := deferred[field.Deferrable.Label]
+				di := 0
+				if ok {
+					dfs.AddField(field)
+					di = len(dfs.Values) - 1
+				} else {
+					dfs = graphql.NewFieldSet([]graphql.CollectedField{field})
+					deferred[field.Deferrable.Label] = dfs
+				}
+				dfs.Concurrently(di, func(ctx context.Context) graphql.Marshaler {
+					return innerFunc(ctx, dfs)
+				})
+
+				// don't run the out.Concurrently() call below
+				out.Values[i] = graphql.Null
+				continue
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+		default:
+			panic("unknown field " + strconv.Quote(field.Name))
+		}
+	}
+	out.Dispatch(ctx)
+	if out.Invalids > 0 {
+		return graphql.Null
+	}
+
+	atomic.AddInt32(&ec.Deferred, int32(len(deferred)))
+
+	for label, dfs := range deferred {
+		ec.ProcessDeferredGroup(graphql.DeferredGroup{
+			Label:    label,
+			Path:     graphql.GetPath(ctx),
+			FieldSet: dfs,
+			Context:  ctx,
+		})
+	}
+
+	return out
+}
+
 var locationImplementors = []string{"Location"}
 
 func (ec *executionContext) _Location(ctx context.Context, sel ast.SelectionSet, obj *model.Location) graphql.Marshaler {
@@ -30155,16 +31012,13 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 		case "latestCloudEvent":
 			field := field
 
-			innerFunc := func(ctx context.Context, fs *graphql.FieldSet) (res graphql.Marshaler) {
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
 				defer func() {
 					if r := recover(); r != nil {
 						ec.Error(ctx, ec.Recover(ctx, r))
 					}
 				}()
 				res = ec._Query_latestCloudEvent(ctx, field)
-				if res == graphql.Null {
-					atomic.AddUint32(&fs.Invalids, 1)
-				}
 				return res
 			}
 
@@ -30228,6 +31082,25 @@ func (ec *executionContext) _Query(ctx context.Context, sel ast.SelectionSet) gr
 					}
 				}()
 				res = ec._Query_events(ctx, field)
+				return res
+			}
+
+			rrm := func(ctx context.Context) graphql.Marshaler {
+				return ec.OperationContext.RootResolverMiddleware(ctx,
+					func(ctx context.Context) graphql.Marshaler { return innerFunc(ctx, out) })
+			}
+
+			out.Concurrently(i, func(ctx context.Context) graphql.Marshaler { return rrm(innerCtx) })
+		case "latestSignals":
+			field := field
+
+			innerFunc := func(ctx context.Context, _ *graphql.FieldSet) (res graphql.Marshaler) {
+				defer func() {
+					if r := recover(); r != nil {
+						ec.Error(ctx, ec.Recover(ctx, r))
+					}
+				}()
+				res = ec._Query_latestSignals(ctx, field)
 				return res
 			}
 
@@ -35169,10 +36042,6 @@ func (ec *executionContext) marshalNBoolean2bool(ctx context.Context, sel ast.Se
 	return res
 }
 
-func (ec *executionContext) marshalNCloudEvent2githubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapper(ctx context.Context, sel ast.SelectionSet, v CloudEventWrapper) graphql.Marshaler {
-	return ec._CloudEvent(ctx, sel, &v)
-}
-
 func (ec *executionContext) marshalNCloudEvent2ᚕᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapperᚄ(ctx context.Context, sel ast.SelectionSet, v []*CloudEventWrapper) graphql.Marshaler {
 	ret := graphql.MarshalSliceConcurrently(ctx, len(v), 0, false, func(ctx context.Context, i int) graphql.Marshaler {
 		fc := graphql.GetFieldContext(ctx)
@@ -35449,22 +36318,16 @@ func (ec *executionContext) marshalNPrivilege2string(ctx context.Context, sel as
 
 var (
 	unmarshalNPrivilege2string = map[string]string{
-		"VEHICLE_NON_LOCATION_DATA":    tokenclaims.PermissionGetNonLocationHistory,
-		"VEHICLE_COMMANDS":             tokenclaims.PermissionExecuteCommands,
-		"VEHICLE_CURRENT_LOCATION":     tokenclaims.PermissionGetCurrentLocation,
-		"VEHICLE_ALL_TIME_LOCATION":    tokenclaims.PermissionGetLocationHistory,
-		"VEHICLE_VIN_CREDENTIAL":       tokenclaims.PermissionGetVINCredential,
-		"VEHICLE_APPROXIMATE_LOCATION": tokenclaims.PermissionGetApproximateLocation,
-		"VEHICLE_RAW_DATA":             tokenclaims.PermissionGetRawData,
+		"VEHICLE_NON_LOCATION_DATA":    tokenclaims.AbilityTelemetryRead,
+		"VEHICLE_ALL_TIME_LOCATION":    tokenclaims.AbilityLocationPrecise,
+		"VEHICLE_APPROXIMATE_LOCATION": tokenclaims.AbilityLocationApproximate,
+		"VEHICLE_RAW_DATA":             tokenclaims.AbilityRawRead,
 	}
 	marshalNPrivilege2string = map[string]string{
-		tokenclaims.PermissionGetNonLocationHistory:  "VEHICLE_NON_LOCATION_DATA",
-		tokenclaims.PermissionExecuteCommands:        "VEHICLE_COMMANDS",
-		tokenclaims.PermissionGetCurrentLocation:     "VEHICLE_CURRENT_LOCATION",
-		tokenclaims.PermissionGetLocationHistory:     "VEHICLE_ALL_TIME_LOCATION",
-		tokenclaims.PermissionGetVINCredential:       "VEHICLE_VIN_CREDENTIAL",
-		tokenclaims.PermissionGetApproximateLocation: "VEHICLE_APPROXIMATE_LOCATION",
-		tokenclaims.PermissionGetRawData:             "VEHICLE_RAW_DATA",
+		tokenclaims.AbilityTelemetryRead:       "VEHICLE_NON_LOCATION_DATA",
+		tokenclaims.AbilityLocationPrecise:     "VEHICLE_ALL_TIME_LOCATION",
+		tokenclaims.AbilityLocationApproximate: "VEHICLE_APPROXIMATE_LOCATION",
+		tokenclaims.AbilityRawRead:             "VEHICLE_RAW_DATA",
 	}
 )
 
@@ -35881,6 +36744,13 @@ func (ec *executionContext) marshalOBoolean2ᚖbool(ctx context.Context, sel ast
 	return res
 }
 
+func (ec *executionContext) marshalOCloudEvent2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚐCloudEventWrapper(ctx context.Context, sel ast.SelectionSet, v *CloudEventWrapper) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	return ec._CloudEvent(ctx, sel, v)
+}
+
 func (ec *executionContext) unmarshalOCloudEventFilter2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐCloudEventFilter(ctx context.Context, v any) (*model.CloudEventFilter, error) {
 	if v == nil {
 		return nil, nil
@@ -36053,6 +36923,13 @@ func (ec *executionContext) marshalOJSON2githubᚗcomᚋDIMOᚑNetworkᚋdqᚋin
 		return graphql.Null
 	}
 	return v
+}
+
+func (ec *executionContext) marshalOLatestSignals2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐLatestSignals(ctx context.Context, sel ast.SelectionSet, v *model.LatestSignals) graphql.Marshaler {
+	if v == nil {
+		return graphql.Null
+	}
+	return ec._LatestSignals(ctx, sel, v)
 }
 
 func (ec *executionContext) marshalOLocation2ᚖgithubᚗcomᚋDIMOᚑNetworkᚋdqᚋinternalᚋgraphᚋmodelᚐLocation(ctx context.Context, sel ast.SelectionSet, v *model.Location) graphql.Marshaler {

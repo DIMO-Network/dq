@@ -131,6 +131,25 @@ type DuckLakeMaterializer struct {
 	// before the cursor advances, deterministically reproducing a crash
 	// mid-span. nil in production.
 	windowCommitHook func(windowIndex int) error
+	// latestPub, when set (WithLatestPublisher), receives every decoded signal
+	// batch before its catalog transaction — see publishLatest for the ordering
+	// rationale. Best-effort by contract; nil disables it.
+	latestPub LatestPublisher
+
+	// Daily rollup refresh state (dq#55; daily_rollup.go). Single-writer like
+	// the dirty sets: mutated only on the decode-loop goroutine.
+	//
+	// dailyMode/dailyDelay come from WithDailyRollup; dailyWatermark is the
+	// loaded UTC-midnight boundary (zero until LoadDailyRollupState, or when no
+	// refresh has ever run — the seed case); dailyStateLoaded gates the hot
+	// path so late-subject marking never runs against an unloaded watermark.
+	// dailyLateSeen dedups late-subject INSERTs between refreshes (bounded by
+	// maxDirtySubjects; overflow only costs duplicate rows in the late table).
+	dailyMode        DailyRollupMode
+	dailyDelay       time.Duration
+	dailyWatermark   time.Time
+	dailyStateLoaded bool
+	dailyLateSeen    map[string]struct{}
 }
 
 // WithBackfillMode toggles backfill tuning (skip the cross-batch dedup anti-join;
@@ -291,10 +310,11 @@ func (m *DuckLakeMaterializer) ensureSchema(ctx context.Context) error {
 	}
 	defer func() { _ = os.Remove(evTmp) }()
 
-	// The partition/sort ALTERs must run ONLY when a table is first created, so
-	// check existence before building the DDL. The three decoded tables are only
-	// ever created by this block, so "exists" implies "already partitioned/sorted"
-	// (see setupStatements for why re-ALTERing is a crash, not a no-op).
+	// A decoded table's layout is declared in its CREATE, and only a missing table
+	// is created, so check existence before building the DDL: an existing table
+	// gets no layout statement at all (see setupStatements for why re-declaring
+	// layout with an ALTER is a crash, not a no-op, and for the one case an
+	// existing table can lack its layout).
 	exists := map[string]bool{}
 	for _, t := range []string{"signals", "events", "signals_latest", "events_latest"} {
 		ok, err := m.tableExists(ctx, "lake", t)
@@ -396,19 +416,11 @@ func (m *DuckLakeMaterializer) ensureLayoutGuard(ctx context.Context) error {
 			"(SELECT 1 FROM meta.dq_layout WHERE key = 'num_latest_buckets')", duck.NumLatestBuckets),
 	}
 	// Same concurrent-bootstrap conflict retry as the schema statements above.
+	// meta is the catalog's side database (din's consumer-progress home), not
+	// a DuckLake catalog, so the stamp touches no DuckLake metadata and cannot
+	// move the catalog's format version.
 	for _, s := range stmts {
-		var err error
-		for attempt := 0; attempt < 5; attempt++ {
-			if _, err = m.db.ExecContext(ctx, s); err == nil || !isCommitConflict(err) {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
-			}
-		}
-		if err != nil {
+		if err := m.execRetryConflict(ctx, s); err != nil {
 			return fmt.Errorf("ensuring layout stamp: %w", err)
 		}
 	}
@@ -451,10 +463,14 @@ func (m *DuckLakeMaterializer) ensureLayoutGuard(ctx context.Context) error {
 // partitioned-but-unsorted, so per-vehicle reads zone-map-prune within the subject_bucket
 // instead of scanning it whole (scale review #4). Crash-safe and idempotent: the ALTER is
 // issued ONLY when the sort spec is currently absent (re-derived from the catalog each
-// boot), so a normal reboot mints zero schema changes — the same discipline the first-create
-// ALTER gating enforces (re-ALTERing an active spec is the schema-version-churn hazard the
-// gating avoids). Existing data files re-sort lazily as the rollup rewrites/merges them; new
-// writes are sorted immediately.
+// boot), so a normal reboot mints zero schema changes — the same discipline as declaring
+// layout only in a missing table's CREATE (setupStatements; re-ALTERing an active spec is the
+// schema-version-churn hazard that gating avoids). A rollup created by this binary already
+// carries the sort in its CREATE, so this only ever fires on a catalog older than #4.
+// Existing data files re-sort lazily as the rollup rewrites/merges them; new writes are
+// sorted immediately. The ALTER is a layout change only: it runs over the same ATTACH as
+// every other statement, pinned by DUCKLAKE_VERSION and without AUTOMATIC_MIGRATION, so it
+// never changes the shared catalog's format version.
 //
 // OPERATIONAL NOTE (adversarial review): the ALTER bumps the DuckLake schema_version and
 // renames the inline-data tables, so on the ONE upgrade boot it opens the same "din
@@ -491,17 +507,9 @@ func (m *DuckLakeMaterializer) migrateLatestSort(ctx context.Context) error {
 		if sorted {
 			continue
 		}
-		stmt := fmt.Sprintf(`ALTER TABLE lake.%s SET SORTED BY (subject)`, table)
-		var aerr error
-		for attempt := 0; attempt < 5; attempt++ {
-			if _, aerr = m.db.ExecContext(ctx, stmt); aerr == nil || !isCommitConflict(aerr) {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
-			}
+		aerr := m.execRetryConflict(ctx, fmt.Sprintf(`ALTER TABLE lake.%s SET SORTED BY (subject)`, table))
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if aerr != nil {
 			m.log.Warn().Err(aerr).Str("table", table).Msg("sort migration: SET SORTED BY failed; staying unsorted, will retry next boot (#4)")
@@ -546,21 +554,33 @@ func (m *DuckLakeMaterializer) columnExists(ctx context.Context, table, column s
 	return n > 0, nil
 }
 
+// decodedPartitionSpec and decodedSortSpec are the layout of the decoded base
+// tables (lake.signals, lake.events); see setupStatements.
+const (
+	decodedPartitionSpec = `(subject_bucket, year("timestamp"), month("timestamp"), day("timestamp"))`
+	decodedSortSpec      = `(subject, "timestamp")`
+)
+
 // setupStatements builds the ordered ensureSchema DDL given which of the three
 // decoded tables already exist (keyed "signals"/"events"/"signals_latest").
 //
-// The SET PARTITIONED BY / SET SORTED BY ALTERs are emitted ONLY for a table that
-// does not yet exist. They are NOT idempotent: DuckLake bumps the catalog
-// schema_version on every ALTER even when the spec is unchanged, and it names the
-// inline-data tables ducklake_inlined_data_<table_id>_<schema_version> — so each
-// re-ALTER renames them out from under din's maintenance, whose inline_flush then
-// drops the superseded ones; an in-flight inline read hits the missing table and
-// the ducklake extension throws a FATAL that invalidates the session and crash-
-// loops the materializer. Gating the ALTERs on first creation is what makes a
-// reboot mint zero new snapshots. Partitioning is catalog metadata that only
-// affects data written after it is set, so a genuinely fresh catalog must still
-// configure it on creation — which this does. "timestamp" is quoted because it is
-// a DuckDB keyword.
+// The partition/sort layout is declared IN the CREATE (DDL the DuckDB 2.0 ducklake
+// extension accepts; on a 1.0 catalog it records the same partition and sort rows
+// the old ALTERs did), so a table and its layout commit as one statement. The old
+// CREATE-then-ALTER pair auto-committed each statement on its own, so an ALTER
+// that failed after the CREATE landed (catalog blip, pod killed) left a table
+// without its layout; see the trade-off below.
+//
+// Layout is emitted ONLY for a table that does not yet exist, and no SET
+// PARTITIONED BY / SET SORTED BY ALTER is ever re-issued. Those ALTERs are NOT
+// idempotent: DuckLake bumps the catalog schema_version on every ALTER even when
+// the spec is unchanged (still true on DuckDB 2.0), and it names the inline-data
+// tables ducklake_inlined_data_<table_id>_<schema_version> — so each re-ALTER
+// renames them out from under din's maintenance, whose inline_flush then drops the
+// superseded ones; an in-flight inline read hits the missing table and the
+// ducklake extension throws a FATAL that invalidates the session and crash-loops
+// the materializer. Gating layout on first creation is what makes a reboot mint
+// zero new snapshots. "timestamp" is quoted because it is a DuckDB keyword.
 //
 // The time partition is the year/month/day TRIPLE: DuckLake's year()/month()/
 // day() are component extractions (day(x) alone is day-of-month 1-31, NOT a
@@ -570,26 +590,24 @@ func (m *DuckLakeMaterializer) columnExists(ctx context.Context, table, column s
 // partition, so a low-traffic (bucket, day) keeps its tiny files forever;
 // accepted for layout legibility.
 //
-// Trade-off: a decoded table created WITHOUT this layout (older code, partial
-// setup) would not be re-laid-out. That can't happen here because this block is
-// their only creator, so the existence gate is sufficient and simpler than reading
-// the live partition spec and ALTERing on drift. setupStatements is pure so the
-// idempotency guarantee is unit-testable without a live DuckLake.
+// Trade-off: an existing decoded table is never re-laid-out. This block can no
+// longer create one without its layout, but a table the old CREATE-then-ALTER pair
+// left without it stays that way: the existence gate skips it, and every later
+// file lands unpartitioned and unsorted. Re-declaring layout on boot is the crash
+// described above, so repairing such a table is a one-off manual ALTER, not
+// something this function does. setupStatements is pure so the idempotency
+// guarantee is unit-testable without a live DuckLake.
 func setupStatements(exists map[string]bool, sigTmp, evTmp string) []string {
 	var stmts []string
 	if !exists["signals"] {
-		stmts = append(stmts,
-			fmt.Sprintf("CREATE TABLE IF NOT EXISTS lake.signals AS SELECT * FROM read_parquet(%s) LIMIT 0", sqlLit(sigTmp)),
-			`ALTER TABLE lake.signals SET PARTITIONED BY (subject_bucket, year("timestamp"), month("timestamp"), day("timestamp"))`,
-			`ALTER TABLE lake.signals SET SORTED BY (subject, "timestamp")`,
-		)
+		stmts = append(stmts, fmt.Sprintf(
+			"CREATE TABLE IF NOT EXISTS lake.signals PARTITIONED BY %s SORTED BY %s AS SELECT * FROM read_parquet(%s) LIMIT 0",
+			decodedPartitionSpec, decodedSortSpec, sqlLit(sigTmp)))
 	}
 	if !exists["events"] {
-		stmts = append(stmts,
-			fmt.Sprintf("CREATE TABLE IF NOT EXISTS lake.events AS SELECT * FROM read_parquet(%s) LIMIT 0", sqlLit(evTmp)),
-			`ALTER TABLE lake.events SET PARTITIONED BY (subject_bucket, year("timestamp"), month("timestamp"), day("timestamp"))`,
-			`ALTER TABLE lake.events SET SORTED BY (subject, "timestamp")`,
-		)
+		stmts = append(stmts, fmt.Sprintf(
+			"CREATE TABLE IF NOT EXISTS lake.events PARTITIONED BY %s SORTED BY %s AS SELECT * FROM read_parquet(%s) LIMIT 0",
+			decodedPartitionSpec, decodedSortSpec, sqlLit(evTmp)))
 	}
 	if !exists["signals_latest"] {
 		// signals_latest is the per-(subject,name) latest+summary rollup (CHD-3):
@@ -602,7 +620,12 @@ func setupStatements(exists map[string]bool, sigTmp, evTmp string) []string {
 		// timestamp (epoch when the name has no nonzero fix) — it is what lets
 		// LOCATION latest queries (currentLocationCoordinates, the most common
 		// telemetry read) serve from the rollup instead of a full-history
-		// deduped GROUP BY.
+		// deduped GROUP BY. SORTED BY (subject) clusters each subject_bucket file
+		// by subject so a per-vehicle latest/dataSummary/location read prunes to a
+		// few row groups via parquet zone maps instead of scanning the whole bucket
+		// (~fleet/256 rows) — scale review #4. A rollup created before the sort
+		// existed is migrated once by migrateLatestSort, gated on the sort being
+		// absent.
 		stmts = append(stmts,
 			`CREATE TABLE IF NOT EXISTS lake.signals_latest (
 				subject VARCHAR, subject_bucket INTEGER, name VARCHAR,
@@ -610,13 +633,8 @@ func setupStatements(exists map[string]bool, sigTmp, evTmp string) []string {
 				value_number DOUBLE, value_string VARCHAR,
 				loc_lat DOUBLE, loc_lon DOUBLE, loc_hdop DOUBLE, loc_heading DOUBLE,
 				loc_ts TIMESTAMP WITH TIME ZONE,
-				count BIGINT, first_seen TIMESTAMP WITH TIME ZONE, last_seen TIMESTAMP WITH TIME ZONE)`,
-			`ALTER TABLE lake.signals_latest SET PARTITIONED BY (subject_bucket)`,
-			// SORTED BY (subject) clusters each subject_bucket file by subject so a per-vehicle
-			// latest/dataSummary/location read prunes to a few row groups via parquet zone maps
-			// instead of scanning the whole bucket (~fleet/256 rows) — scale review #4. Existing
-			// catalogs are migrated by migrateLatestSort (below), gated on the sort being absent.
-			`ALTER TABLE lake.signals_latest SET SORTED BY (subject)`,
+				count BIGINT, first_seen TIMESTAMP WITH TIME ZONE, last_seen TIMESTAMP WITH TIME ZONE)
+			PARTITIONED BY (subject_bucket) SORTED BY (subject)`,
 		)
 	} else if !exists["signals_latest.loc_ts"] {
 		// Migrate catalogs whose rollup predates loc_ts (H9). Emitted only
@@ -635,22 +653,33 @@ func setupStatements(exists map[string]bool, sigTmp, evTmp string) []string {
 		// recomputes touched subjects from the (subject,timestamp,name,source)-deduped
 		// base (LakeEventsDeduped's key), so it is a materialized view of
 		// GetEventSummaries — parity by construction. Partitioned by subject_bucket
-		// like the base. Same first-creation ALTER gating as the other decoded tables
-		// (see the doc above): the ALTER is emitted only on create, so a reboot mints
-		// zero schema changes.
+		// like the base and sorted by subject like signals_latest (#4; an older
+		// unsorted table is migrated by migrateLatestSort). Same first-creation
+		// layout gating as the other decoded tables (see the doc above): the layout
+		// is declared only on create, so a reboot mints zero schema changes.
 		stmts = append(stmts,
 			`CREATE TABLE IF NOT EXISTS lake.events_latest (
 				subject VARCHAR, subject_bucket INTEGER, name VARCHAR,
 				count BIGINT,
-				first_seen TIMESTAMP WITH TIME ZONE, last_seen TIMESTAMP WITH TIME ZONE)`,
-			`ALTER TABLE lake.events_latest SET PARTITIONED BY (subject_bucket)`,
-			// See signals_latest above (#4); existing catalogs migrated by migrateLatestSort.
-			`ALTER TABLE lake.events_latest SET SORTED BY (subject)`,
+				first_seen TIMESTAMP WITH TIME ZONE, last_seen TIMESTAMP WITH TIME ZONE)
+			PARTITIONED BY (subject_bucket) SORTED BY (subject)`,
 		)
 	}
 	// The remaining statements are genuinely idempotent (CREATE IF NOT EXISTS /
 	// guarded INSERT) and mint no schema change, so they run on every boot.
 	stmts = append(stmts,
+		// raw_types_latest is the per-(subject,type) summary rollup of din's
+		// lake.raw_events (dq#40): it serves availableCloudEventTypes in one small
+		// file instead of a ~62-file all-partition scan (the summary is the one
+		// query that can use neither of raw_events' partition keys). Rebuilt in
+		// full on an interval by RecomputeRawTypesRollup — no dirty tracking,
+		// because raw_events prunes on nothing, so one whole-table pass costs the
+		// same as any per-subject recompute and also self-heals retention drift.
+		// Deliberately UNPARTITIONED (~subjects × types rows), hence no ALTER and
+		// no first-creation gating: this CREATE is genuinely idempotent.
+		`CREATE TABLE IF NOT EXISTS lake.raw_types_latest (
+			subject VARCHAR, type VARCHAR, count BIGINT,
+			first_seen TIMESTAMP WITH TIME ZONE, last_seen TIMESTAMP WITH TIME ZONE)`,
 		"CREATE TABLE IF NOT EXISTS lake.ingest_progress (partition VARCHAR, cursor VARCHAR)",
 		// Seed the cursor row once so every advance is a compare-and-swap UPDATE
 		// against a single row (CHD-9). Without a pre-seeded row the first writer
@@ -706,17 +735,23 @@ func (m *DuckLakeMaterializer) RunOnce(ctx context.Context, dec eventDecoder) (i
 	if err != nil {
 		return 0, err
 	}
-	head, err := m.headSnapshot(ctx)
+	head, oldestPending, err := m.snapshotState(ctx, cur)
 	if err != nil {
 		return 0, err
 	}
 	cursorSnapshotID.Set(float64(cur))
 	headSnapshotID.Set(float64(head))
 	if head <= cur {
-		observeLakeLag(nil)           // caught up: no decode lag
+		observeLakeLag(nil)           // caught up: no straggler to report
+		observeCommitLag(time.Time{}) // …and nothing un-decoded, so no decode lag either
 		m.reportProgressNow(ctx, cur) // flush any throttled tail (no-op if already reported)
 		return 0, nil
 	}
+	// Decode position, on the same clock as LAKE_SNAPSHOT_RETENTION — read on every
+	// pass (not only on commit) so a decoder falling behind while still committing is
+	// visible before it approaches the retention horizon. Free: it rides along on the
+	// head read above rather than costing a scan of its own.
+	observeCommitLag(oldestPending)
 
 	// Drain the (cur, head] backlog in memory-bounded snapshot-span chunks so a
 	// large lag/restart/backfill can't materialize the whole delta at once and
@@ -764,6 +799,7 @@ func (m *DuckLakeMaterializer) processChunk(ctx context.Context, cur, head int64
 	// fat snapshot can't materialize whole and OOM the writer (#1c). Only the final
 	// window advances the cursor, so a crash mid-span re-reads from cur and the
 	// anti-join collapses already-written windows — exactly-once preserved.
+	spanStart := time.Now()
 	res, err := m.decodeAndWriteSpan(ctx, cur, to, dec)
 	if err != nil {
 		if errors.Is(err, errSnapshotMoved) {
@@ -780,6 +816,12 @@ func (m *DuckLakeMaterializer) processChunk(ctx context.Context, cur, head int64
 	}
 
 	if res.rawRows > 0 {
+		// One line per committed span so a slow drain is diagnosable from logs
+		// alone: span width, rows in/out, and wall-clock (phase split is in
+		// dq_materializer_phase_seconds).
+		m.log.Info().Int64("from", cur).Int64("to", to).Int("raw_rows", res.rawRows).
+			Int("signal_rows", res.signalRows).Int("event_rows", res.eventRows).
+			Dur("took", time.Since(spanStart)).Msg("span committed")
 		observeLakeLagAt(res.oldest) // decode lag = age of the oldest pending event
 		// A span committed: feed the freshness/throughput alerts (CHD-12).
 		batchesTotal.WithLabelValues(lakeMetricType).Inc()
@@ -799,7 +841,15 @@ func (m *DuckLakeMaterializer) processChunk(ctx context.Context, cur, head int64
 	// via this decoder's own writes. Don't burn a cursor-advance — the next pass
 	// re-reads the empty range cheaply and moves once real data arrives.
 	if to >= head {
-		observeLakeLag(nil)           // no pending raw events: no decode lag
+		observeLakeLag(nil) // no pending raw events: no decode lag
+		// …and no decode lag either. This zero is load-bearing: when caught up the
+		// cursor deliberately sits BELOW head (head counts this decoder's own
+		// signals/events/rollup snapshots and din's maintenance snapshots, which
+		// never advance it), so RunOnce's every-pass commit-lag query sees those
+		// own snapshots as "un-decoded" and would otherwise report their age —
+		// growing all night on an idle node, which is the exact false positive
+		// this metric exists to replace.
+		observeCommitLag(time.Time{})
 		m.reportProgressNow(ctx, cur) // flush the drained position once (no-op if unchanged)
 		return 0, cur, true, nil
 	}
@@ -1018,15 +1068,42 @@ func (m *DuckLakeMaterializer) cursor(ctx context.Context) (int64, error) {
 	return n, nil
 }
 
-func (m *DuckLakeMaterializer) headSnapshot(ctx context.Context) (int64, error) {
+// snapshotState reads, from ONE materialization of lake.snapshots(), both the
+// catalog head and the commit time of the oldest snapshot the decoder has not
+// consumed (zero when caught up — the FILTER matches nothing and min() is NULL).
+//
+// The two travel together deliberately. DUCKLAKE_SNAPSHOTS does not accept a
+// pushed-down predicate — EXPLAIN puts the FILTER in a separate operator above the
+// function — so a standalone "oldest pending" query costs a whole second scan of
+// every snapshot in the catalog, on a poll loop that already scans them once for
+// head. As a FILTER aggregate it is one more pass over rows already in memory, so
+// decode position costs nothing beyond what reading head already cost. (It is in
+// fact one round trip cheaper than reading head alone used to be.)
+//
+// The trade-off of merging: this query is on the decode path, so a mistake in the
+// FILTER clause fails a pass rather than silently skipping a metric. That is what
+// TestDuckLake_CommitLagTracksDecodePosition exists to catch — and it is moot in
+// practice, since a broken snapshots() read takes head with it and decode cannot
+// proceed regardless.
+//
+// Commit time is decode POSITION: unlike the snapshot-id backlog it is denominated
+// in seconds and directly comparable to LAKE_SNAPSHOT_RETENTION, and unlike
+// dq_materializer_lag_seconds it says nothing about how late the producers are.
+func (m *DuckLakeMaterializer) snapshotState(ctx context.Context, cur int64) (int64, time.Time, error) {
 	var head sql.NullInt64
-	if err := m.db.QueryRowContext(ctx, "SELECT max(snapshot_id) FROM lake.snapshots()").Scan(&head); err != nil {
-		return 0, fmt.Errorf("reading head snapshot: %w", err)
+	var oldestPending sql.NullTime
+	if err := m.db.QueryRowContext(ctx,
+		"SELECT max(snapshot_id), min(snapshot_time) FILTER (WHERE snapshot_id > ?) FROM lake.snapshots()",
+		cur).Scan(&head, &oldestPending); err != nil {
+		return 0, time.Time{}, fmt.Errorf("reading snapshot state: %w", err)
 	}
 	if !head.Valid {
-		return 0, nil
+		return 0, time.Time{}, nil
 	}
-	return head.Int64, nil
+	if !oldestPending.Valid {
+		return head.Int64, time.Time{}, nil
+	}
+	return head.Int64, oldestPending.Time, nil
 }
 
 // readDelta reconstructs the raw events inserted in (from, to].
@@ -1152,7 +1229,9 @@ func (m *DuckLakeMaterializer) nextWindow(ctx context.Context, from, to int64, a
 				readLimit = rem
 			}
 		}
+		readStart := time.Now()
 		resolved, last, got, err := m.readDeltaWindow(ctx, from, to, *after, *hasAfter, readLimit)
+		phaseSeconds.WithLabelValues("read_delta").Observe(time.Since(readStart).Seconds())
 		if err != nil {
 			return nil, c, err
 		}
@@ -1163,10 +1242,17 @@ func (m *DuckLakeMaterializer) nextWindow(ctx context.Context, from, to int64, a
 		*hasAfter = true
 		c.rawRows += got
 		winBytes += rawResidentBytes(resolved)
+		// One clock read for the window, not one per row: time.Now() is ~half the
+		// cost of the whole observation (measured ~50ns/row with it, ~30 without),
+		// and every row in a window is being aged against the same instant anyway.
+		windowNow := time.Now()
 		for i := range resolved {
 			c.oldest = earlier(c.oldest, resolved[i].Time)
+			observeEventAgeAt(windowNow, resolved[i].Time) // the distribution behind c.oldest's min
 		}
+		decodeStart := time.Now()
 		d := dec.decodeEvents(ctx, resolved)
+		phaseSeconds.WithLabelValues("decode").Observe(time.Since(decodeStart).Seconds())
 		appendDecoded(win, d)
 		c.signalRows += d.signalCount
 		c.eventRows += d.eventCount
@@ -1181,14 +1267,6 @@ func (m *DuckLakeMaterializer) nextWindow(ctx context.Context, from, to int64, a
 	return win, c, nil
 }
 
-// decodeAndWriteSpan decodes and writes the (from, to] insert delta in byte/row-bounded
-// windows (finding #1c). Every window but the last is written idempotently WITHOUT
-// advancing the cursor; the final window's commit advances the cursor from→to coupled to
-// its insert, exactly as the pre-#1c monolithic commit did. So the invariant holds:
-// cursor advanced ⟺ every window durable. A crash mid-span leaves the cursor at `from`;
-// restart re-reads the whole span and the cloud_event_id anti-join collapses the windows
-// that already landed. Returns 0 rawRows (and does NOT touch the cursor) for an empty
-// span, leaving the caller to run the empty-span/caught-up handling.
 // defaultMaxDaysPerWindow bounds the distinct UTC days one write transaction
 // touches (scale review R3 #13). DuckLake writes ≥1 data file per touched
 // (subject_bucket, day) partition per TRANSACTION, so a reconnect-storm window
@@ -1290,6 +1368,14 @@ func (m *DuckLakeMaterializer) writeSplitWindow(ctx context.Context, dec *decode
 	return m.writeWindow(ctx, parts[len(parts)-1])
 }
 
+// decodeAndWriteSpan decodes and writes the (from, to] insert delta in byte/row-bounded
+// windows (finding #1c). Every window but the last is written idempotently WITHOUT
+// advancing the cursor; the final window's commit advances the cursor from→to coupled to
+// its insert, exactly as the pre-#1c monolithic commit did. So the invariant holds:
+// cursor advanced ⟺ every window durable. A crash mid-span leaves the cursor at `from`;
+// restart re-reads the whole span and the cloud_event_id anti-join collapses the windows
+// that already landed. Returns 0 rawRows (and does NOT touch the cursor) for an empty
+// span, leaving the caller to run the empty-span/caught-up handling.
 func (m *DuckLakeMaterializer) decodeAndWriteSpan(ctx context.Context, from, to int64, dec eventDecoder) (spanCounts, error) {
 	var total spanCounts
 	var after rawRowKey
@@ -1314,9 +1400,11 @@ func (m *DuckLakeMaterializer) decodeAndWriteSpan(ctx context.Context, from, to 
 			// The previous window is now known NOT to be the last, so write it as an
 			// intermediate window (idempotent, no cursor advance), day-span-split so a
 			// backdated flush can't fan out a month of partitions in one txn (R3 #13).
+			writeStart := time.Now()
 			if err := m.writeSplitWindow(ctx, pending); err != nil {
 				return total, err
 			}
+			phaseSeconds.WithLabelValues("write_window").Observe(time.Since(writeStart).Seconds())
 			if m.windowCommitHook != nil {
 				if err := m.windowCommitHook(windowIdx); err != nil {
 					return total, err
@@ -1338,9 +1426,11 @@ func (m *DuckLakeMaterializer) decodeAndWriteSpan(ctx context.Context, from, to 
 	// collapses the parts that already landed.
 	parts := splitBatchByDaySpan(pending, m.maxDaysPerWindow)
 	for _, part := range parts[:len(parts)-1] {
+		writeStart := time.Now()
 		if err := m.writeWindow(ctx, part); err != nil {
 			return total, err
 		}
+		phaseSeconds.WithLabelValues("write_window").Observe(time.Since(writeStart).Seconds())
 		if m.windowCommitHook != nil {
 			if err := m.windowCommitHook(windowIdx); err != nil {
 				return total, err
@@ -1348,9 +1438,11 @@ func (m *DuckLakeMaterializer) decodeAndWriteSpan(ctx context.Context, from, to 
 		}
 		windowIdx++
 	}
+	commitStart := time.Now()
 	if err := m.commit(ctx, parts[len(parts)-1], from, to); err != nil {
 		return total, err
 	}
+	phaseSeconds.WithLabelValues("commit").Observe(time.Since(commitStart).Seconds())
 	return total, nil
 }
 
@@ -1431,6 +1523,11 @@ func (m *DuckLakeMaterializer) BackfillTimeRange(ctx context.Context, dec eventD
 // re-run. The wider probe is the correct trade-off for a rare repair op. The dedup
 // anti-join is always kept (never skipDedup) for the same reason.
 func (m *DuckLakeMaterializer) backfillWrite(ctx context.Context, dec *decodedBatch) error {
+	// Backfilled (arbitrarily-old) rows publish too: the fold discards anything
+	// older than the cache, and a backfill of a permanently-skipped range (#1a)
+	// may well carry a dormant subject's genuinely-latest reading.
+	settled := m.publishLatest(ctx, dec)
+	defer settled()
 	var cleanup []string
 	defer func() {
 		for _, f := range cleanup {
@@ -1549,6 +1646,9 @@ func (m *DuckLakeMaterializer) resolveBlobs(ctx context.Context, events []cloude
 	if len(fetch) == 0 {
 		return events, nil
 	}
+	defer func(start time.Time) {
+		phaseSeconds.WithLabelValues("resolve_blobs").Observe(time.Since(start).Seconds())
+	}(time.Now())
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(blobFetchConcurrency)
@@ -1706,6 +1806,8 @@ func scanRawEvent(rows *sql.Rows) (cloudevent.RawEvent, string, error) {
 // commit writes the decoded rows and advances the snapshot cursor in one
 // transaction: the inserts and the cursor move atomically.
 func (m *DuckLakeMaterializer) commit(ctx context.Context, dec *decodedBatch, from, to int64) error {
+	settled := m.publishLatest(ctx, dec)
+	defer settled()
 	var cleanup []string
 	defer func() {
 		for _, f := range cleanup {
@@ -1791,23 +1893,26 @@ func (m *DuckLakeMaterializer) insertDecodedSteady(ctx context.Context, tx *sql.
 		}
 		cleanup = append(cleanup, tmp)
 		tsMin, tsMax := timeRange(dec.signals, func(r SignalRow) time.Time { return r.Timestamp })
-		// #5b: steady-state lake.signals_latest is maintained INCREMENTALLY here
-		// (O(batch), not an O(history) recompute per flush). The count delta must be
-		// captured BEFORE the base insert — afterwards the batch rows are in the base and
-		// the NOT-EXISTS probe finds them, yielding delta 0 (that is exactly what makes a
-		// replayed window idempotent). Backfill (bulk/arbitrarily-old) skips the fold and
-		// defers to the end-of-catch-up recompute (markDirtyFromBatch marks it dirty).
-		if !m.backfillMode {
-			if err := m.captureRollupDelta(ctx, tx, tmp); err != nil {
-				return cleanup, err
-			}
-		}
+		// lake.signals_latest is NOT touched here (dq#55 step 5): the per-pass
+		// incremental fold (#5b) was removed once the daily watermarked refresh
+		// (daily_rollup.go) became the rollup's only writer — its three
+		// lake.signals scans were the dominant, day-length-dependent term in
+		// span cost, and its DELETE raced din's compaction into duplicate rows.
+		// The span transaction is now base-insert + late-subject marking only.
 		if _, err := tx.ExecContext(ctx, antiJoinInsert("lake.signals", tmp, tsMin, tsMax, m.backfillMode)); err != nil {
 			return cleanup, fmt.Errorf("insert signals: %w", err)
 		}
-		if !m.backfillMode {
-			if err := m.foldSignalsRollup(ctx, tx, tmp); err != nil {
-				return cleanup, err
+		// Record late arrivals for the daily rollup refresh (dq#55): a row
+		// stamped before the daily watermark is invisible to every future
+		// constant-predicate fold, so its subject must be marked for the
+		// refresh's bounded recompute. In THIS transaction, so the mark is
+		// crash-atomic with the rows it marks. Normally zero rows and skipped
+		// entirely; a no-op until the daily watermark is loaded.
+		if m.dailyActive() {
+			if stmt, args := m.lateDailyInsert(dec.signals); stmt != "" {
+				if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+					return cleanup, fmt.Errorf("record daily-rollup late subjects: %w", err)
+				}
 			}
 		}
 	}
@@ -1822,27 +1927,28 @@ func (m *DuckLakeMaterializer) insertDecodedSteady(ctx context.Context, tx *sql.
 			return cleanup, fmt.Errorf("insert events: %w", err)
 		}
 	}
-	// CLAMPED rows (see decodedBatch.clampedSignals): same capture->insert->fold
-	// cycle, but through the timestamp-unbounded anti-join so a pre-clamp
-	// at-rest copy of the same reading suppresses the duplicate. The capture
-	// variant keeps count consistent with the suppressed insert.
+	// CLAMPED rows (see decodedBatch.clampedSignals): the same base insert, but
+	// through the timestamp-unbounded anti-join so a pre-clamp at-rest copy of
+	// the same reading suppresses the duplicate. lake.signals_latest is not
+	// touched here, exactly as for the unclamped rows above (dq#55: the daily
+	// refresh is its only writer, and it recomputes from the base, so a
+	// suppressed insert can never be counted). Late-subject marking applies to
+	// clamped rows too: the clamp anchor is the stored envelope time, which a
+	// backlog or backfill can place before the daily watermark.
 	if len(dec.clampedSignals) > 0 {
 		tmp, err := writeTempParquet(m.tempDir, writeSignalParquet, dec.clampedSignals)
 		if err != nil {
 			return cleanup, err
 		}
 		cleanup = append(cleanup, tmp)
-		if !m.backfillMode {
-			if err := m.captureRollupDeltaClamped(ctx, tx, tmp); err != nil {
-				return cleanup, err
-			}
-		}
 		if _, err := tx.ExecContext(ctx, antiJoinInsertClamped("lake.signals", tmp, m.backfillMode)); err != nil {
 			return cleanup, fmt.Errorf("insert clamped signals: %w", err)
 		}
-		if !m.backfillMode {
-			if err := m.foldSignalsRollup(ctx, tx, tmp); err != nil {
-				return cleanup, err
+		if m.dailyActive() {
+			if stmt, args := m.lateDailyInsert(dec.clampedSignals); stmt != "" {
+				if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+					return cleanup, fmt.Errorf("record daily-rollup late subjects (clamped): %w", err)
+				}
 			}
 		}
 	}
@@ -1862,9 +1968,11 @@ func (m *DuckLakeMaterializer) insertDecodedSteady(ctx context.Context, tx *sql.
 // markDirtyFromBatch records the subjects dec wrote so the decoupled rollups refresh
 // only their rows, escalating to a full rebuild if a dirty set overflows its cap (a
 // fleet-wide catch-up would otherwise grow the maps unbounded — see the field docs).
-// signals_latest is now maintained incrementally at commit time (#5b), so signals are
-// dirtied ONLY under backfillMode (the deferred bulk catch-up recomputes them at the
-// end); events_latest still uses the decoupled recompute, so events are always dirtied.
+// signals_latest is maintained by the daily refresh (dq#55), so signals are dirtied
+// ONLY under backfillMode — the bulk catch-up's touched set, which
+// PersistDailyLateSubjects hands to the late table (and FlushRollup recomputes
+// directly in the tests-only mode off); events_latest still uses the decoupled
+// recompute, so events are always dirtied.
 // Single-writer: mutated only on the decode-loop goroutine.
 func (m *DuckLakeMaterializer) markDirtyFromBatch(dec *decodedBatch) {
 	if m.backfillMode {
@@ -1889,132 +1997,13 @@ func (m *DuckLakeMaterializer) markDirtyFromBatch(dec *decodedBatch) {
 		m.dirtyEventSubjects = map[string]struct{}{}
 		m.eventRollupFullRebuild = true
 	}
-}
-
-// captureRollupDelta stages, into the per-connection temp table _rollup_delta, the number
-// of NEWLY-DISTINCT (subject, name, timestamp) tuples this batch adds — i.e. the exact
-// increment to lake.signals_latest.count (#5b). It must run BEFORE the base insert: it
-// probes lake.signals for tuples that DON'T already exist, so a redelivery or a
-// same-(subject,name,timestamp) collision (which the count must not double) contributes 0,
-// and a replayed window (rows already at rest) yields 0 — the idempotency the crash-
-// recovery path relies on. The probe matches on the EXACT timestamp (partition-pruned by
-// subject_bucket + the day partition), deliberately NOT clamped to the anti-join's 30d
-// dedup window: an ancient (>30d) redelivery must still find its existing row so count
-// stays equal to a full RecomputeRollup, even though the physical anti-join may re-insert a
-// duplicate row (the read-path QUALIFY dedup collapses that, and count must match it).
-func (m *DuckLakeMaterializer) captureRollupDelta(ctx context.Context, tx *sql.Tx, sigParquet string) error {
-	q := fmt.Sprintf(`CREATE OR REPLACE TEMPORARY TABLE _rollup_delta AS
-SELECT b.subject, b.name, CAST(count(*) AS BIGINT) AS delta
-FROM (SELECT DISTINCT subject, name, subject_bucket, "timestamp" FROM read_parquet(%[1]s)) b
-WHERE NOT EXISTS (
-  SELECT 1 FROM lake.signals s
-  WHERE s.subject_bucket = b.subject_bucket AND s.subject = b.subject AND s.name = b.name
-    AND s."timestamp" = b."timestamp"
-)
-GROUP BY b.subject, b.name`, sqlLit(sigParquet))
-	if _, err := tx.ExecContext(ctx, q); err != nil {
-		return fmt.Errorf("capture rollup count delta: %w", err)
+	// Post-commit only (this function's contract): the late-subject rows this
+	// batch INSERTed (insertDecodedSteady) are durable, so they may now be
+	// dedup-skipped by future batches (daily_rollup.go).
+	if m.dailyActive() {
+		m.markLateDailySeen(dec.signals)
+		m.markLateDailySeen(dec.clampedSignals)
 	}
-	return nil
-}
-
-// captureRollupDeltaClamped is captureRollupDelta for the CLAMPED parquet: a
-// clamped row only counts toward lake.signals_latest.count when it will BOTH
-// actually insert (the timestamp-unbounded (subject_bucket, cloud_event_id,
-// name) probe antiJoinInsertClamped uses finds nothing at rest — a pre-clamp
-// garbage-timestamp copy suppresses the insert, so it must suppress the count
-// too) AND add a newly-distinct (subject, name, timestamp) tuple (the read
-// path QUALIFYs on that key). count(DISTINCT timestamp) collapses two
-// different-event clamped rows landing on the same anchor second, matching
-// the read-side collapse.
-func (m *DuckLakeMaterializer) captureRollupDeltaClamped(ctx context.Context, tx *sql.Tx, sigParquet string) error {
-	q := fmt.Sprintf(`CREATE OR REPLACE TEMPORARY TABLE _rollup_delta AS
-SELECT b.subject, b.name, CAST(count(DISTINCT b."timestamp") AS BIGINT) AS delta
-FROM (SELECT DISTINCT subject, name, subject_bucket, "timestamp", cloud_event_id FROM read_parquet(%[1]s)) b
-WHERE NOT EXISTS (
-  SELECT 1 FROM lake.signals s
-  WHERE s.subject_bucket = b.subject_bucket AND s.cloud_event_id = b.cloud_event_id AND s.name = b.name
-)
-AND NOT EXISTS (
-  SELECT 1 FROM lake.signals s
-  WHERE s.subject_bucket = b.subject_bucket AND s.subject = b.subject AND s.name = b.name
-    AND s."timestamp" = b."timestamp"
-)
-GROUP BY b.subject, b.name`, sqlLit(sigParquet))
-	if _, err := tx.ExecContext(ctx, q); err != nil {
-		return fmt.Errorf("capturing clamped rollup delta: %w", err)
-	}
-	return nil
-}
-
-// foldSignalsRollup folds this batch into lake.signals_latest incrementally, EXACTLY as a
-// full recompute would (proven by the differential test), but O(batch) instead of
-// O(history) (#5b). It runs AFTER the base insert, inside the same transaction:
-//   - RECENCY (timestamp, value_*, loc_*, loc_ts) is recomputed from the base but BOUNDED
-//     to "timestamp >= the row's prior latest" — the new latest is either in this batch
-//     (newer) or unchanged (the prior row still qualifies), so the bound is exact yet
-//     prunes every day-partition older than the prior latest. This makes recency
-//     SELF-HEALING (recomputed from the base each batch), matching the recompute's deduped
-//     arg_max via ORDER BY timestamp DESC, cloud_event_id ASC.
-//   - COUNT is prev.count + the captured NOT-EXISTS delta; FIRST_SEEN is min(prev, batch).
-//     These carry forward (idempotent on replay), and self-heal via the boot rebuild
-//     (RecomputeRollup / LAKE_REBUILD_ROLLUP_ON_BOOT) if a rollup row is ever lost.
-// A (subject,name) with no prior rollup row folds against zero — correct in steady state
-// (a newly-seen signal has no prior base); a mass-loss (dropped rollup) is the boot
-// rebuild's job, exactly as before.
-func (m *DuckLakeMaterializer) foldSignalsRollup(ctx context.Context, tx *sql.Tx, sigParquet string) error {
-	build := fmt.Sprintf(`CREATE OR REPLACE TEMPORARY TABLE _rollup_new AS
-WITH affected AS (
-  SELECT subject, name, any_value(subject_bucket) AS subject_bucket, min("timestamp") AS batch_min
-  FROM read_parquet(%[1]s) GROUP BY subject, name
-),
-prev AS (
-  SELECT l.subject, l.name, l."timestamp" AS prev_ts, l.loc_ts AS prev_loc_ts, l.count AS prev_count, l.first_seen AS prev_first
-  FROM lake.signals_latest l
-  WHERE EXISTS (SELECT 1 FROM affected a WHERE a.subject = l.subject AND a.name = l.name)
-),
-recency AS (
-  SELECT s.subject, s.name, s."timestamp" AS ts, s.value_number, s.value_string
-  FROM lake.signals s
-  JOIN affected a ON s.subject = a.subject AND s.name = a.name AND s.subject_bucket = a.subject_bucket
-  LEFT JOIN prev p ON p.subject = s.subject AND p.name = s.name
-  WHERE s."timestamp" >= coalesce(p.prev_ts, make_timestamp(0))
-  QUALIFY row_number() OVER (PARTITION BY s.subject, s.name ORDER BY s."timestamp" DESC, s.cloud_event_id ASC) = 1
-),
-locrec AS (
-  SELECT s.subject, s.name, s."timestamp" AS loc_ts, s.loc_lat, s.loc_lon, s.loc_hdop, s.loc_heading
-  FROM lake.signals s
-  JOIN affected a ON s.subject = a.subject AND s.name = a.name AND s.subject_bucket = a.subject_bucket
-  LEFT JOIN prev p ON p.subject = s.subject AND p.name = s.name
-  WHERE (s.loc_lat != 0 OR s.loc_lon != 0) AND s."timestamp" >= coalesce(p.prev_loc_ts, make_timestamp(0))
-  QUALIFY row_number() OVER (PARTITION BY s.subject, s.name ORDER BY s."timestamp" DESC, s.cloud_event_id ASC) = 1
-)
-SELECT a.subject, a.subject_bucket, a.name,
-  r.ts AS "timestamp", r.value_number, r.value_string,
-  coalesce(lr.loc_lat, 0) AS loc_lat, coalesce(lr.loc_lon, 0) AS loc_lon,
-  coalesce(lr.loc_hdop, 0) AS loc_hdop, coalesce(lr.loc_heading, 0) AS loc_heading,
-  coalesce(lr.loc_ts, make_timestamp(0)) AS loc_ts,
-  coalesce(p.prev_count, 0) + coalesce(d.delta, 0) AS count,
-  LEAST(coalesce(p.prev_first, a.batch_min), a.batch_min) AS first_seen,
-  r.ts AS last_seen
-FROM affected a
-JOIN recency r ON r.subject = a.subject AND r.name = a.name
-LEFT JOIN locrec lr ON lr.subject = a.subject AND lr.name = a.name
-LEFT JOIN prev p ON p.subject = a.subject AND p.name = a.name
-LEFT JOIN _rollup_delta d ON d.subject = a.subject AND d.name = a.name`, sqlLit(sigParquet))
-	if _, err := tx.ExecContext(ctx, build); err != nil {
-		return fmt.Errorf("build incremental rollup rows: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM lake.signals_latest WHERE EXISTS (SELECT 1 FROM _rollup_new n WHERE n.subject = lake.signals_latest.subject AND n.name = lake.signals_latest.name)`); err != nil {
-		return fmt.Errorf("delete superseded rollup rows: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO lake.signals_latest (subject, subject_bucket, name, "timestamp", value_number, value_string, loc_lat, loc_lon, loc_hdop, loc_heading, loc_ts, count, first_seen, last_seen)
-		 SELECT subject, subject_bucket, name, "timestamp", value_number, value_string, loc_lat, loc_lon, loc_hdop, loc_heading, loc_ts, count, first_seen, last_seen FROM _rollup_new`); err != nil {
-		return fmt.Errorf("insert incremental rollup rows: %w", err)
-	}
-	return nil
 }
 
 // writeWindow writes an INTERMEDIATE pagination window (finding #1c): the decoded rows
@@ -2029,6 +2018,8 @@ func (m *DuckLakeMaterializer) writeWindow(ctx context.Context, dec *decodedBatc
 		len(dec.clampedSignals) == 0 && len(dec.clampedEvents) == 0 {
 		return nil
 	}
+	settled := m.publishLatest(ctx, dec)
+	defer settled()
 	var cleanup []string
 	defer func() {
 		for _, f := range cleanup {
@@ -2285,25 +2276,14 @@ func (m *DuckLakeMaterializer) PruneDecoded(ctx context.Context, retention time.
 const signalsLatestColumns = ` (subject, subject_bucket, name, "timestamp", value_number, ` +
 	`value_string, loc_lat, loc_lon, loc_hdop, loc_heading, loc_ts, count, first_seen, last_seen) `
 
-// rollupSelectSQL is the FULL-history recompute of a set of rollup rows. Steady-state
-// maintenance no longer uses it — lake.signals_latest is folded INCREMENTALLY at commit
-// time (foldSignalsRollup, #5b), O(batch) not O(history). This recompute is retained for
-// the paths that genuinely need a from-scratch rebuild: the disaster-recovery / boot
-// rebuild (RecomputeRollup / LAKE_REBUILD_ROLLUP_ON_BOOT) and the deferred bulk-backfill
-// catch-up (FlushRollup over backfill-dirtied subjects). Kept byte-identical to the fold's
-// result — the differential test (tests/ducklake_incremental_rollup_test.go) asserts the
-// incremental path equals this recompute across redelivery, same-timestamp collision,
-// out-of-order arrival, multi-window spans, and crash-replay.
-//
-// Why the fold is exact where a naive `timestamp >= floor` recompute would not be:
-// RECENCY (timestamp/value_*/loc_*/loc_ts) IS recomputed each batch, but bounded to
-// `timestamp >= the row's prior latest` — the new latest is either in the batch or the
-// prior row still qualifies, so the bound prunes old day-partitions without dropping the
-// answer (self-healing + exact). COUNT and FIRST_SEEN are the full-history aggregates a
-// floor would corrupt, so they are NOT floored: count carries forward as prev.count + a
-// NOT-EXISTS delta over DISTINCT (subject,name,timestamp) — collisions and redeliveries
-// contribute 0, and a replayed window contributes 0 (idempotent) — and first_seen min-folds
-// the batch min. Both self-heal via this recompute on boot if a rollup row is ever lost.
+// rollupSelectSQL is the FULL-history recompute of a set of rollup rows — the single
+// definition of what a lake.signals_latest row IS. Every writer derives from it: the
+// daily refresh (dq#55) seeds with it bounded to timestamp < W, folds with it over
+// [W_old, W_new), and recomputes late subjects with it bounded to < W; the
+// disaster-recovery / boot rebuild (RecomputeRollup / LAKE_REBUILD_ROLLUP_ON_BOOT)
+// and the tests-only mode-off FlushRollup run it unbounded. (The per-pass
+// incremental fold that once maintained the rollup at commit time (#5b) was removed
+// in dq#55 step 5 — the daily refresh is the only steady-state writer.)
 func rollupSelectSQL(whereClause string) string {
 	const locNonzero = "(loc_lat != 0 OR loc_lon != 0)"
 	return fmt.Sprintf(`SELECT subject, any_value(subject_bucket) AS subject_bucket, name,
@@ -2329,8 +2309,11 @@ func rollupSelectSQL(whereClause string) string {
 const rollupSubjectChunk = 500
 
 // FlushRollup recomputes lake.signals_latest for every subject whose base rows
-// changed since the last flush (the decoupled, off-commit rollup maintenance).
-// A no-op when nothing is dirty. Subject-scoped, not bucket-scoped (B2): a
+// changed since the last flush. Since dq#55 step 5 the signals path below the
+// mode gate runs only under the tests-only mode off (steady state dirties
+// signal subjects solely in backfillMode, and mode on diverts those to the
+// late set); it is kept because mode-off tests and the backfill flush still
+// exercise it. A no-op when nothing is dirty. Subject-scoped, not bucket-scoped (B2): a
 // bucket recompute is O(the bucket's entire retained history) and bucket
 // dirtiness saturates at trivial fleet activity, which made every flush a
 // full-table recompute on the decode goroutine. Recomputing only the dirty
@@ -2340,6 +2323,19 @@ const rollupSubjectChunk = 500
 // flushed chunks refreshed and the rest dirty for the next pass.
 // Single-writer: called only on the decode-loop goroutine.
 func (m *DuckLakeMaterializer) FlushRollup(ctx context.Context) error {
+	// Under the daily rollup (dq#55 step 4) lake.signals_latest is maintained
+	// EXCLUSIVELY by the watermarked refresh: an unbounded per-subject
+	// recompute here would fold rows with timestamp >= the watermark into the
+	// table and break the disjoint count split the summaries union relies on.
+	// Backfill-dirtied subjects are handed to the late set instead
+	// (PersistDailyLateSubjects, which RunBackfill calls BEFORE this) and
+	// healed bounded at the next refresh; an overflow already dropped the
+	// watermark there, forcing a reseed. Nothing is lost by clearing here.
+	if m.dailyMode == DailyRollupOn {
+		m.dirtySubjects = map[string]struct{}{}
+		m.rollupFullRebuild = false
+		return nil
+	}
 	if m.rollupFullRebuild {
 		// The dirty set overflowed maxDirtySubjects (fleet-wide catch-up):
 		// rebuild everything, bucket-chunked and memory-bounded. Clear the
@@ -2428,6 +2424,15 @@ func (m *DuckLakeMaterializer) recomputeSubjects(ctx context.Context, bucket int
 // instead of materializing the whole-table QUALIFY window at once. Safe to run
 // while the single-writer materializer is offline.
 func (m *DuckLakeMaterializer) RecomputeRollup(ctx context.Context) error {
+	// Under the daily rollup (dq#55) an UNBOUNDED rebuild would fold rows past
+	// the watermark into lake.signals_latest and break the disjoint count
+	// split. The equivalent recovery is a reseed: delete the watermark row
+	// (lake.ingest_progress, dailyWatermarkPartition) and the next refresh
+	// rebuilds bounded to a fresh boundary. Refused before the gauge goes up:
+	// nothing is rebuilt, so nothing must read as rebuilding.
+	if m.dailyMode == DailyRollupOn {
+		return fmt.Errorf("RecomputeRollup is disabled under MATERIALIZER_DAILY_ROLLUP_MODE=on: drop the daily watermark row to force a bounded reseed instead")
+	}
 	return trackRollupRebuild(func() error { // R3 #20: observable rebuild-in-progress
 		buckets := make([]int, duck.NumLatestBuckets)
 		for i := range buckets {

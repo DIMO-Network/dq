@@ -45,6 +45,28 @@ spec:
           annotations:
             summary: GraphQL error rate above 5%
             description: More than 5% of GraphQL requests are erroring; check catalog/S3 health and recent deploys.
+        # Every request dq could not check against the vehicle's control era
+        # (decision 44): it decided on the last confirmed read instead, serving
+        # data clipped at it, unchecked (a live or not-held car), cut by the
+        # delete rules on a remembered tombstone, or whole on a soft tombstone
+        # not yet in effect, or refused it with token_stale or 503
+        # control_unavailable. Any one is worth a look.
+        - alert: DQControlUnavailable
+          expr: sum(increase(dq_control_unavailable_total[5m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: dq served clipped data or refused it because the directory could not be read
+            description: >-
+              dq could not read vehicles' control state from DIRECTORY_URL, so it
+              decided on the last confirmed read instead: it clipped grants at it,
+              served them unchecked for a car it found live or not held, cut them
+              by the delete rules for a car it found deleted, served them whole
+              for a soft delete not yet in effect, or refused them with
+              token_stale or 503 control_unavailable (did-directory spec decision
+              44). Check the
+              directory's health and dq's dq_control_read_seconds{result="error"}.
 {{- if (.Values.prometheusRule | default dict).materializerEnabled }}
     # The entire dq-materializer group (its alerts AND the dq:pipeline_snapshot_backlog
     # recording rule) is gated on materializerEnabled (C6): materializer metrics are
@@ -54,22 +76,37 @@ spec:
     - name: dq-materializer
       rules:
         - alert: DQMaterializerDecodeLag
-          expr: max by (type) (dq_materializer_lag_seconds) > 300
-          for: 10m
+          # Keyed off commit lag (decode position), NOT dq_materializer_lag_seconds.
+          # That gauge is now − min(event time) over the batch — PRODUCER lateness,
+          # and a min at that, so a single hourly-reporting device sets it for ~600
+          # rows. On the GCP node it sat at 11–13h through every business day while
+          # decode ran seconds behind, so `> 300` fired more or less permanently
+          # (measured 2026-07-28: 97.7% of rows arrive within 5min; the 0.8% that
+          # are 1–6h old come from 4 of 41 subjects). Same shape as
+          # DinSnapshotAgeNearRetention: an alert true by construction teaches the
+          # channel to be ignored. Threshold is ~2x the observed daily peak
+          # (~50min) and still 36x inside LAKE_SNAPSHOT_RETENTION (72h).
+          expr: max(dq_materializer_commit_lag_seconds) > 7200
+          for: 15m
           labels:
             severity: warning
           annotations:
-            summary: materializer decode lag over 5m for 10m
+            summary: materializer decode position is over 2h behind the catalog
             description: >-
-              Raw cloudevents are arriving faster than the materializer
-              decodes them ({{ "{{ $labels.type }}" }}). Queries serve stale
-              data; din's snapshot expiry is also held back by this consumer floor.
+              The oldest un-decoded DuckLake snapshot has been waiting over 2h —
+              raw events are landing faster than the materializer drains them, so
+              queries serve stale data and din's snapshot expiry is held back by
+              this consumer floor. The clock runs against LAKE_SNAPSHOT_RETENTION
+              (72h), past which the cursor resets and un-decoded data is skipped
+              permanently. For how late the PRODUCERS are (a different question),
+              see dq_materializer_event_age_seconds.
         - alert: DQMaterializerRebuildLong
-          # R3 #20: a full-base rollup rebuild (LAKE_REBUILD_ROLLUP_ON_BOOT or a
-          # dirty-set overflow escalation) runs on the decode goroutine — decode
-          # lag grows for its whole duration while the pod stays Ready. The gauge
-          # distinguishes "rebuilding" from "wedged"; page only when a rebuild
-          # runs far past the expected worst case.
+          # R3 #20: a full-base rollup rebuild runs on the decode goroutine —
+          # LAKE_REBUILD_ROLLUP_ON_BOOT, a dirty-set overflow escalation, or the
+          # daily rollup's seed/reseed (MATERIALIZER_DAILY_ROLLUP_MODE=on) — and
+          # decode lag grows for its whole duration while the pod stays Ready. The
+          # gauge distinguishes "rebuilding" from "wedged"; page only when a
+          # rebuild runs far past the expected worst case.
           expr: max(dq_materializer_rollup_rebuild_running) == 1
           for: 2h
           labels:
@@ -80,9 +117,11 @@ spec:
               An O(history) signals_latest/events_latest rebuild has been
               running for over 2 hours on the single decode goroutine. Decode
               lag grows for its entire duration (DQMaterializerDecodeLag will
-              follow). Check whether the rebuild is progressing or the
-              materializer should be restarted without
-              LAKE_REBUILD_ROLLUP_ON_BOOT.
+              follow). Check whether the rebuild is progressing (the
+              materializer logs which rebuild started: the boot rebuild, an
+              overflow escalation, or a daily-rollup seed). If
+              LAKE_REBUILD_ROLLUP_ON_BOOT started it, consider restarting the
+              materializer without it.
         - alert: DQMaterializerStalled
           # Label algebra matters here (H1): bare `and` intersects on ALL labels,
           # and rate() over a differently-labeled counter never matches an
@@ -90,7 +129,12 @@ spec:
           # are aggregated to the empty label set and joined `and on()`. The
           # `or vector(0)` keeps the left side alive when the counter has gone
           # stale/absent-but-scraped (a pod that stopped committing entirely).
-          expr: (sum(rate(dq_materializer_batches_total[30m])) or vector(0)) == 0 and on() max(dq_materializer_lag_seconds) > 0
+          # "Pending work" is decode position, not producer lateness: gating on
+          # dq_materializer_lag_seconds > 0 tied this alert to whether some device
+          # was late rather than to whether anything is waiting to be decoded (and
+          # it read 0 while genuinely behind whenever the last batch happened to be
+          # all-fresh). commit_lag > 0 is the direct statement.
+          expr: (sum(rate(dq_materializer_batches_total[30m])) or vector(0)) == 0 and on() max(dq_materializer_commit_lag_seconds) > 0
           for: 30m
           labels:
             severity: critical
@@ -135,8 +179,11 @@ spec:
         # backlog: head is the catalog-global max snapshot id, which includes
         # this decoder's own signals/events/rollup snapshots and din's
         # maintenance snapshots, so the value stays non-zero when fully caught
-        # up — use it for trend/growth, and dq_materializer_lag_seconds for the
-        # decode-lag SLO. Since materializer metrics are registered only in the
+        # up — use it for trend/growth, and dq_materializer_commit_lag_seconds
+        # for the decode-lag SLO (that one zeroes on the caught-up branch and is
+        # denominated in seconds, so it is comparable to retention; a snapshot
+        # COUNT is not — 176 snapshots was ~50min here). Since materializer
+        # metrics are registered only in the
         # materializer process (H2), this record is empty (not a misleading 0)
         # while the materializer is down.
         - record: dq:pipeline_snapshot_backlog

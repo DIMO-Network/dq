@@ -26,6 +26,13 @@ var errOrClauseUnsupported = errors.New("lake fetch: Or clauses in advanced filt
 
 const lakeRawEvents = "lake.raw_events"
 
+// lakeRawTypesLatest is the per-(subject,type) summary rollup of lake.raw_events
+// (dq#40). Unpartitioned by design: at ~subjects × types rows it is one small
+// file, and the type-summary read costs 1 file either way — bucketing would only
+// buy #36's fragmentation. Rebuilt in full by the materializer on an interval
+// (RecomputeRawTypesRollup); created by its ensureSchema.
+const lakeRawTypesLatest = "lake.raw_types_latest"
+
 // defaultFetchScanWindow bounds a subject-less, id-less lake fetch as a DoS
 // guard against scanning all of raw_events (CHD-34). It is NOT a correctness
 // bound: no lookback floor is applied when the caller supplies no `after`
@@ -73,6 +80,31 @@ func voidingClause(ref string) string {
 		ref, lakeRawEvents)
 }
 
+// rawEventDedupQualify collapses redelivered duplicates of one raw event to a
+// single row on the same second-precision header key the fetch path dedups on.
+// din's writer is a blind append, so duplicates can persist past the NATS
+// DuplicateWindow on lag, failover, or replay; a bare count(*) over the base
+// would inflate per-type totals. Shared by the live type-summary scan and the
+// raw_types_latest rollup recompute (RawTypesRollupSelect) so the two cannot
+// drift. Columns are unqualified: apply it to a projection of the bare table.
+const rawEventDedupQualify = ` QUALIFY ROW_NUMBER() OVER` +
+	` (PARTITION BY subject, date_trunc('second', time), type, source, id ORDER BY time) = 1`
+
+// RawTypesRollupSelect builds the SELECT the materializer writes into
+// lake.raw_types_latest (dq#40): per-(subject,type) count/first_seen/last_seen
+// over the whole of lake.raw_events, tombstone-voided and redelivery-deduped
+// with the very predicates the live scan uses (voidingClause +
+// rawEventDedupQualify) — so the rollup is a materialized view of
+// GetCloudEventTypeSummariesAdvanced by construction. It lives here, next to
+// those predicates, rather than in the materializer, so parity survives edits
+// to either.
+func RawTypesRollupSelect() string {
+	deduped := fmt.Sprintf(`SELECT subject, type, time FROM %s WHERE 1=1%s%s`,
+		lakeRawEvents, voidingClause(lakeRawEvents), rawEventDedupQualify)
+	return fmt.Sprintf(`SELECT subject, type, CAST(count(*) AS BIGINT) AS count,`+
+		` min(time) AS first_seen, max(time) AS last_seen FROM (%s) GROUP BY subject, type`, deduped)
+}
+
 // LakeEventService serves the eventrepo.EventService surface from
 // lake.raw_events. Index lookups return a header + an ObjectInfo locator;
 // payload resolution reads inline data (or presigns a blob).
@@ -82,6 +114,14 @@ type LakeEventService struct {
 	presigner  eventrepo.Presigner
 	bucket     string // parquet/blob bucket for presigning and blob download
 	blobCipher *blobcrypt.Cipher
+
+	// rawTypesRollupReady caches that lake.raw_types_latest exists, so
+	// GetCloudEventTypeSummariesAdvanced serves eligible filters from the rollup
+	// (dq#40) instead of the ~62-file full scan. Until it does — a fresh catalog,
+	// or a query pod that started before the materializer created the table — the
+	// summary falls back to the scan. One-way (false→true) and self-healing:
+	// re-checked each call while false, exactly like Queries.eventsRollupReady.
+	rawTypesRollupReady atomic.Bool
 }
 
 // NewLakeEventService constructs a LakeEventService backed by svc (which must
@@ -108,14 +148,22 @@ var _ eventrepo.EventService = (*LakeEventService)(nil)
 // and events referenced by a tombstone are excluded. ORDER BY direction:
 // DESC (newest-first) by default, ASC
 // (oldest-first) when filter.TimestampAsc is true.
-func (l *LakeEventService) queryLakeRaw(ctx context.Context, filter RawFilter, limit int) ([]cloudevent.StoredEvent, error) {
-	return l.queryLakeRawCols(ctx, filter, limit, RawEventColumns)
+func (l *LakeEventService) queryLakeRaw(ctx context.Context, filter RawFilter, limit int, op string) ([]cloudevent.StoredEvent, error) {
+	return l.queryLakeRawCols(ctx, filter, limit, RawEventColumns, op)
 }
 
 // queryLakeRawCols is queryLakeRaw with an explicit projection: index lookups
 // pass rawEventIndexColumns so payload column chunks are never read (H8);
 // payload fetches (by-id point lookups) pass RawEventColumns.
-func (l *LakeEventService) queryLakeRawCols(ctx context.Context, filter RawFilter, limit int, cols string) ([]cloudevent.StoredEvent, error) {
+//
+// op is the caller's dq_lake_read_seconds label. It is passed rather than
+// derived from cols because the projection does not separate the shapes that
+// matter: fetchIndexSearch and fetchLatestIndex share rawEventIndexColumns but
+// one is a bounded scan and the other a LIMIT 1, and blending them (or blending
+// either with the by-id point lookups) produces a multi-modal histogram whose
+// quantiles describe no real query.
+func (l *LakeEventService) queryLakeRawCols(ctx context.Context, filter RawFilter, limit int, cols, op string) ([]cloudevent.StoredEvent, error) {
+	defer observeLakeRead(op, time.Now())
 	// Apply the default lookback only when nothing else narrows the scan: not a
 	// point lookup by id (GetCloudEventFromIndex), and not a subject-scoped
 	// fetch. A subject prunes via raw_events' (subject, time) sort + zone maps to
@@ -150,15 +198,22 @@ func (l *LakeEventService) queryLakeRawCols(ctx context.Context, filter RawFilte
 	// the old "fetch limit*2, dedup in a Go map, truncate to limit" pattern,
 	// which silently returned a short page when over half the window was
 	// duplicates and materialized a dedup map per query (SR-11).
+	// The ORDER BY carries id/type tiebreakers because e.time alone is not a
+	// total order: din emits one upload as several typed rows sharing a second
+	// (and an id), so a bare `ORDER BY time` leaves ties that DuckDB may break
+	// differently between identical executions of the same query on the same
+	// data. That nondeterminism made paging unstable and made the by-id batch
+	// fetch drop a different id's rows on each run (#50). The tiebreakers follow
+	// the requested direction so a reversed page reads back as the exact mirror.
 	q := fmt.Sprintf(
 		"SELECT %s FROM %s e WHERE %s%s "+
 			"QUALIFY ROW_NUMBER() OVER ("+
 			"PARTITION BY e.subject, date_trunc('second', e.time), e.type, e.source, e.id "+
 			"ORDER BY e.time) = 1 "+
-			"ORDER BY e.time %s LIMIT %d",
+			"ORDER BY e.time %[5]s, e.id %[5]s, e.type %[5]s LIMIT %d",
 		cols, lakeRawEvents, where, voiding, order, limit)
 
-	rows, err := l.svc.DB().QueryContext(ctx, q, args...)
+	rows, err := l.svc.queryLake(ctx, op, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("querying lake raw_events: %w", err)
 	}
@@ -191,7 +246,7 @@ func (l *LakeEventService) ListIndexesAdvanced(ctx context.Context, limit int, o
 	if err != nil {
 		return nil, err
 	}
-	evs, err := l.queryLakeRawCols(ctx, f, limit, rawEventIndexColumns)
+	evs, err := l.queryLakeRawCols(ctx, f, limit, rawEventIndexColumns, "fetchIndexSearch")
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +270,7 @@ func (l *LakeEventService) GetLatestIndexAdvanced(ctx context.Context, opts *grp
 	}
 	f.TimestampAsc = false // always newest-first for "get latest"
 
-	evs, err := l.queryLakeRawCols(ctx, f, 1, rawEventIndexColumns)
+	evs, err := l.queryLakeRawCols(ctx, f, 1, rawEventIndexColumns, "fetchLatestIndex")
 	if err != nil {
 		return cloudevent.CloudEvent[eventrepo.ObjectInfo]{}, err
 	}
@@ -239,30 +294,114 @@ func (l *LakeEventService) GetLatestIndex(ctx context.Context, opts *grpc.Search
 // GetCloudEventTypeSummariesAdvanced returns per-type counts and time ranges
 // matching opts. Voided events are excluded (ExcludeVoided always true here).
 //
-// This intentionally does NOT apply defaultFetchScanWindow: first_seen/last_seen
-// are all-time min/max per type, so a lookback bound would corrupt them; the
-// summary query is therefore unbounded
-// (SR-10). raw_events is partitioned by (type, day), so a type filter still
-// prunes; an unfiltered summary is an inherent full scan by definition.
+// Subject/type-only filters serve from the lake.raw_types_latest rollup
+// (dq#40): the scan was the slowest read on the node (~62 parquet files for ~4
+// rows, ~97% per-file S3 cost) because this is the one query that discards both
+// of raw_events' partition keys by construction — first_seen/last_seen are
+// all-time so it can't take a time bound, and "which types exist" can't take a
+// type filter. Narrower filters (source, producer, time bounds, …) fall back to
+// the live scan; so does an empty rollup result (getTypeSummariesRollup's doc).
+// The fetchTypeSummaryRollup/fetchTypeSummary op split is the fallback-rate
+// visibility (see the op catalog in metrics.go).
 func (l *LakeEventService) GetCloudEventTypeSummariesAdvanced(ctx context.Context, opts *grpc.AdvancedSearchOptions) ([]eventrepo.CloudEventTypeSummary, error) {
 	f, err := filterFromAdvanced(opts)
 	if err != nil {
 		return nil, err
 	}
+	if typeSummaryRollupServable(f) && l.rawTypesRollupAvailable(ctx) {
+		out, err := l.getTypeSummariesRollup(ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+		// Empty is ambiguous — genuinely no events, or a rollup not yet populated
+		// (created but before its first rebuild, or a brand-new subject inside the
+		// rebuild interval). Fall back so both cases stay correct, mirroring
+		// GetEventSummaries' empty-rollup fallback; a genuinely-eventless subject
+		// just pays one extra scan.
+	}
+	return l.getTypeSummariesScan(ctx, f)
+}
+
+// typeSummaryRollupServable reports whether f can be answered from
+// lake.raw_types_latest: only the rollup's own columns (subject, type) may be
+// filtered. Anything narrower — source, producer, id, data_version, extras,
+// tags, time bounds — is not represented in the rollup and must scan.
+// ExcludeVoided is always true on this path and the rollup is voiding-aware;
+// TimestampAsc does not apply to an aggregate.
+func typeSummaryRollupServable(f RawFilter) bool {
+	return len(f.Sources) == 0 && len(f.SourcesNotIn) == 0 &&
+		len(f.Producers) == 0 && len(f.ProducersNotIn) == 0 &&
+		len(f.IDs) == 0 && len(f.IDsNotIn) == 0 &&
+		len(f.DataVersions) == 0 && len(f.DataVersionsNotIn) == 0 &&
+		len(f.Extras) == 0 && len(f.ExtrasNotIn) == 0 &&
+		len(f.Tags) == 0 && len(f.TagsAll) == 0 &&
+		len(f.TagsNotContainAny) == 0 && len(f.TagsNotContainAll) == 0 &&
+		f.After.IsZero() && f.Before.IsZero()
+}
+
+// rawTypesRollupAvailable reports whether lake.raw_types_latest exists, caching
+// a positive result so the metadata check runs only until the materializer has
+// created the table (see the rawTypesRollupReady field doc).
+func (l *LakeEventService) rawTypesRollupAvailable(ctx context.Context) bool {
+	if l.rawTypesRollupReady.Load() {
+		return true
+	}
+	var n int
+	if err := l.svc.db.QueryRowContext(ctx,
+		`SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' AND table_name = 'raw_types_latest'`).
+		Scan(&n); err != nil || n == 0 {
+		return false
+	}
+	l.rawTypesRollupReady.Store(true)
+	return true
+}
+
+// getTypeSummariesRollup serves the per-type summary from lake.raw_types_latest:
+// each stored row is already the deduped, voiding-aware per-(subject,type)
+// count + first/last seen the scan would produce (RawTypesRollupSelect — parity
+// by construction), so this reads one small file instead of every raw_events
+// partition. sum(count) re-aggregates across subjects when the filter names
+// several (or none); the CAST keeps the scan's BIGINT shape (DuckDB sums BIGINT
+// into HUGEINT). Staleness is bounded by the materializer's rebuild interval.
+func (l *LakeEventService) getTypeSummariesRollup(ctx context.Context, f RawFilter) ([]eventrepo.CloudEventTypeSummary, error) {
+	defer observeLakeRead("fetchTypeSummaryRollup", time.Now())
+	where, args := whereClauseQ(f, "")
+	q := fmt.Sprintf(`SELECT type, CAST(sum(count) AS BIGINT) AS cnt,`+
+		` min(first_seen) AS first_seen, max(last_seen) AS last_seen`+
+		` FROM %s WHERE %s GROUP BY type ORDER BY type`, lakeRawTypesLatest, where)
+	return l.scanTypeSummaries(ctx, "fetchTypeSummaryRollup", q, args)
+}
+
+// getTypeSummariesScan computes the summary live from lake.raw_events — the
+// pre-rollup path, kept as the fallback for filters the rollup cannot answer.
+//
+// This intentionally does NOT apply defaultFetchScanWindow: first_seen/last_seen
+// are all-time min/max per type, so a lookback bound would corrupt them; the
+// summary query is therefore unbounded
+// (SR-10). raw_events is partitioned by (type, day), so a type filter still
+// prunes; an unfiltered summary is an inherent full scan by definition.
+func (l *LakeEventService) getTypeSummariesScan(ctx context.Context, f RawFilter) ([]eventrepo.CloudEventTypeSummary, error) {
+	defer observeLakeRead("fetchTypeSummary", time.Now())
 	// Build base WHERE with unqualified columns for the aggregate query.
 	where, args := whereClauseQ(f, "")
-	// Dedup redelivered duplicates (the same second-precision key the fetch path uses)
-	// BEFORE counting, so this count matches what cloudEvents returns — din's writer is
-	// a blind append, so duplicates can persist past the NATS DuplicateWindow on lag,
-	// failover, or replay, and a bare count(*) would inflate the per-type total. Excludes
-	// tombstones and voided events.
-	deduped := fmt.Sprintf(`SELECT type, time FROM %s WHERE %s%s`+
-		` QUALIFY ROW_NUMBER() OVER (PARTITION BY subject, date_trunc('second', time), type, source, id ORDER BY time) = 1`,
-		lakeRawEvents, where, voidingClause(lakeRawEvents))
+	// Dedup redelivered duplicates BEFORE counting so this count matches what
+	// cloudEvents returns (rawEventDedupQualify's doc). Excludes tombstones and
+	// voided events.
+	deduped := fmt.Sprintf(`SELECT type, time FROM %s WHERE %s%s%s`,
+		lakeRawEvents, where, voidingClause(lakeRawEvents), rawEventDedupQualify)
 	q := fmt.Sprintf(`SELECT type, count(*) AS cnt, min(time) AS first_seen, max(time) AS last_seen`+
 		` FROM (%s) GROUP BY type ORDER BY type`, deduped)
+	return l.scanTypeSummaries(ctx, "fetchTypeSummary", q, args)
+}
 
-	rows, err := l.svc.DB().QueryContext(ctx, q, args...)
+// scanTypeSummaries runs a type-summary query (type, count, first_seen,
+// last_seen) and scans the rows, normalizing timestamps to UTC. The column
+// order is shared by the scan and rollup queries, so it lives in one place.
+func (l *LakeEventService) scanTypeSummaries(ctx context.Context, op, q string, args []any) ([]eventrepo.CloudEventTypeSummary, error) {
+	rows, err := l.svc.queryLake(ctx, op, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("lake type summaries: %w", err)
 	}
@@ -292,19 +431,36 @@ func (l *LakeEventService) GetCloudEventTypeSummariesAdvanced(ctx context.Contex
 // downloaded from S3 so the gRPC fetch path returns a non-empty payload. The
 // GraphQL path presigns blobs via PresignBlobURL instead and never reaches the
 // download here.
+//
+// The re-read asks for idRowExpansion rows rather than 1 because (subject, id)
+// selects more than one row; with LIMIT 1 the payload row was whichever type
+// variant the tie-broken sort happened to surface, which need not be the variant
+// the index header names (#50). The header key picks the right one out of the
+// returned set.
 func (l *LakeEventService) GetCloudEventFromIndex(ctx context.Context, index *cloudevent.CloudEvent[eventrepo.ObjectInfo]) (cloudevent.RawEvent, error) {
 	evs, err := l.queryLakeRaw(ctx, RawFilter{
 		Subject:       index.Subject,
 		IDs:           []string{index.ID},
 		ExcludeVoided: true,
-	}, 1)
+	}, idRowExpansion, "fetchByID")
 	if err != nil {
 		return cloudevent.RawEvent{}, err
 	}
 	if len(evs) == 0 {
 		return cloudevent.RawEvent{}, ErrNotFound
 	}
-	return l.resolvePayload(ctx, evs[0])
+	// Prefer the row the index header names; fall back to the newest row for the
+	// id when the caller supplied only a partial header (the gRPC index path
+	// allows subject+id alone).
+	ev := evs[0]
+	want := index.Key()
+	for i := range evs {
+		if evs[i].Key() == want {
+			ev = evs[i]
+			break
+		}
+	}
+	return l.resolvePayload(ctx, ev)
 }
 
 // resolvePayload returns ev's payload, downloading the blob bytes from S3 when
@@ -328,6 +484,11 @@ func (l *LakeEventService) resolvePayload(ctx context.Context, ev cloudevent.Sto
 		}
 		return raw, nil // no blob reference: genuinely empty payload
 	}
+	// Timed from here, not from function entry: the two returns above do no S3
+	// work, and an inline payload is the common case — counting those zeros
+	// would pin fetchPayload's p50 at ~0 and hide the blob-resolution cost this
+	// op exists to measure.
+	defer observeLakeRead("fetchPayload", time.Now())
 	if l.getter == nil {
 		return cloudevent.RawEvent{}, fmt.Errorf("blob payload %s requires an object store but none is configured", ev.DataIndexKey)
 	}
@@ -371,6 +532,28 @@ const maxListPayloadBytes = 256 << 20
 // The gRPC layer maps it to ResourceExhausted.
 var ErrPayloadBudgetExceeded = fmt.Errorf("total payload size exceeds the %d MiB per-call budget: request fewer indexes per call", maxListPayloadBytes>>20)
 
+// idRowExpansion is how many raw_events rows one (subject, id) is budgeted to
+// expand to on the by-id fetch path. (subject, id) is NOT unique: din emits a
+// single upload as several rows sharing one cloudevent id under different types
+// (a dimo.status and a dimo.fingerprint at the same instant), and the dedup
+// QUALIFY keeps all of them because it partitions on type too. ~28% of
+// raw_events rows shared an id with another row when this was measured, with
+// two type variants the observed shape (#50).
+//
+// It is a budget, not an invariant: it sizes the query LIMIT so an IN-list of N
+// ids cannot be truncated below its own row expansion. Under-budgeting is what
+// broke the batch path — an id whose rows all fell past the LIMIT vanished and
+// failed the whole batch — so fetchByIDTruncatedTotal counts any query that
+// comes back full, which is the signal that the budget no longer covers reality.
+const idRowExpansion = 8
+
+// idsPerFetchBatch is the ids-per-query chunk on the by-id fetch path, sized so
+// idsPerFetchBatch × idRowExpansion stays within maxLakeQueryLimit. The absolute
+// row cap per query — the DoS guard the old len(ids) bound was doubling as — is
+// therefore unchanged; only the id count per query shrinks to make room for the
+// expansion.
+const idsPerFetchBatch = maxLakeQueryLimit / idRowExpansion
+
 // ListCloudEventsFromIndexes fetches the payload for each index entry, in input
 // order. It groups the requested ids by subject and issues one query per
 // subject instead of one per index (SR-4) — a list of N indexes for one vehicle
@@ -381,34 +564,62 @@ func (l *LakeEventService) ListCloudEventsFromIndexes(ctx context.Context, index
 	if len(indexes) == 0 {
 		return nil, nil
 	}
+	// (subject, id) pairs repeat within one page whenever an upload's type
+	// variants are both listed, so dedup before building the IN-lists: 50
+	// requested indexes routinely carry far fewer distinct ids, and every
+	// duplicate id would otherwise spend budget in the LIMIT below.
+	type key struct{ subject, id string }
 	idsBySubject := make(map[string][]string)
+	requested := make(map[key]struct{}, len(indexes))
 	for i := range indexes {
-		s := indexes[i].Subject
-		idsBySubject[s] = append(idsBySubject[s], indexes[i].ID)
+		k := key{indexes[i].Subject, indexes[i].ID}
+		if _, dup := requested[k]; dup {
+			continue
+		}
+		requested[k] = struct{}{}
+		idsBySubject[k.subject] = append(idsBySubject[k.subject], k.id)
 	}
 
-	// Keyed (subject, id) on the assumption that (subject, id) is unique — true because
-	// din's id is a content hash. The cloudevent contract only guarantees (id, source)
-	// uniqueness, so if a subject ever held two rows sharing an id (distinct sources),
-	// this map would collapse them to the last and the len(ids) bound below could
-	// truncate a *different* id out, turning the batch into ErrNotFound. Key on the full
-	// header Key() and drop the len(ids) bound if that assumption ever stops holding.
-	type key struct{ subject, id string }
-	found := make(map[key]cloudevent.StoredEvent, len(indexes))
+	// Keyed on the full cloudevent header Key() — (subject, second-truncated
+	// time, type, source, id) — which is the same tuple the dedup QUALIFY
+	// partitions by, so the two cannot disagree about what one event is. Keying
+	// on (subject, id) collapsed an upload's type variants onto whichever row
+	// came last, and paired the index header from the list query with an
+	// arbitrary payload row from this one.
+	found := make(map[string]cloudevent.StoredEvent, len(indexes))
+	// bySubjectID resolves indexes that carry only a partial header: the gRPC
+	// ListCloudEventsFromIndex path lets a caller hand in subject+id with no
+	// time/type/source, and Key() cannot match those. First write wins, and the
+	// query is newest-first with a total order, so the fallback is deterministic.
+	bySubjectID := make(map[key]cloudevent.StoredEvent, len(indexes))
 	for subject, ids := range idsBySubject {
 		// Chunk per subject so the IN-list and the LIMIT stay within
 		// maxLakeQueryLimit. This method is on the exported EventService and is
 		// callable from the gRPC fetch path with an arbitrarily large index batch,
 		// where an uncapped len(ids) would build a giant IN-list and an unbounded
 		// LIMIT.
-		for start := 0; start < len(ids); start += maxLakeQueryLimit {
-			batch := ids[start:min(start+maxLakeQueryLimit, len(ids))]
-			evs, err := l.queryLakeRaw(ctx, RawFilter{Subject: subject, IDs: batch, ExcludeVoided: true}, len(batch))
+		for start := 0; start < len(ids); start += idsPerFetchBatch {
+			batch := ids[start:min(start+idsPerFetchBatch, len(ids))]
+			limit := len(batch) * idRowExpansion
+			evs, err := l.queryLakeRaw(ctx, RawFilter{Subject: subject, IDs: batch, ExcludeVoided: true}, limit, "fetchByIDBatch")
 			if err != nil {
 				return nil, err
 			}
+			if len(evs) == limit {
+				// The result filled its LIMIT, so rows may have been cut past the
+				// sort — the exact condition that used to drop an id and fail the
+				// batch. Alert on this rather than rediscovering it from user-facing
+				// "cloud event not found" errors.
+				fetchByIDTruncatedTotal.Inc()
+				zlog.Warn().Str("subject", subject).Int("ids", len(batch)).Int("rows", len(evs)).
+					Msgf("by-id fetch returned a full page of %d rows; ids may expand past the %d-rows-per-id budget", limit, idRowExpansion)
+			}
 			for _, ev := range evs {
-				found[key{ev.Subject, ev.ID}] = ev
+				found[ev.Key()] = ev
+				k := key{ev.Subject, ev.ID}
+				if _, ok := bySubjectID[k]; !ok {
+					bySubjectID[k] = ev
+				}
 			}
 		}
 	}
@@ -417,7 +628,10 @@ func (l *LakeEventService) ListCloudEventsFromIndexes(ctx context.Context, index
 	// resolution, so no goroutine leaks on the error path).
 	evs := make([]cloudevent.StoredEvent, len(indexes))
 	for i := range indexes {
-		ev, ok := found[key{indexes[i].Subject, indexes[i].ID}]
+		ev, ok := found[indexes[i].Key()]
+		if !ok {
+			ev, ok = bySubjectID[key{indexes[i].Subject, indexes[i].ID}]
+		}
 		if !ok {
 			return nil, ErrNotFound
 		}

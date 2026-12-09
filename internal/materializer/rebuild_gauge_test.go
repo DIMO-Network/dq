@@ -31,3 +31,17 @@ func TestRollupRebuildGauge(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 	assert.Zero(t, testutil.ToFloat64(rollupRebuildRunning), "gauge returns to 0 after failure (no stuck 1)")
 }
+
+// The daily rollup seed opens its span with `defer beginRollupRebuild()()`
+// inside whatever span its caller holds; nesting must keep the gauge at 1
+// until the OUTERMOST span closes, or the alert's `for:` timer resets.
+func TestRollupRebuildGaugeNested(t *testing.T) {
+	require.NoError(t, trackRollupRebuild(func() error {
+		end := beginRollupRebuild()
+		assert.Equal(t, 1.0, testutil.ToFloat64(rollupRebuildRunning))
+		end()
+		assert.Equal(t, 1.0, testutil.ToFloat64(rollupRebuildRunning), "an inner span closing must not drop the gauge")
+		return nil
+	}))
+	assert.Zero(t, testutil.ToFloat64(rollupRebuildRunning), "the outer span closing drops it")
+}

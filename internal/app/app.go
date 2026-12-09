@@ -10,11 +10,13 @@ import (
 	"github.com/99designs/gqlgen/graphql/handler"
 	"github.com/99designs/gqlgen/graphql/handler/extension"
 	"github.com/99designs/gqlgen/graphql/handler/transport"
+	"github.com/DIMO-Network/did-directory/pkg/client"
+	"github.com/DIMO-Network/did-directory/pkg/dpop"
 	"github.com/DIMO-Network/dq/internal/auth"
 	"github.com/DIMO-Network/dq/internal/config"
+	"github.com/DIMO-Network/dq/internal/era"
 	"github.com/DIMO-Network/dq/internal/fetch/rpc"
 	"github.com/DIMO-Network/dq/internal/graph"
-	"github.com/DIMO-Network/dq/internal/identity"
 	"github.com/DIMO-Network/dq/internal/limits"
 	"github.com/DIMO-Network/dq/internal/repositories"
 	"github.com/DIMO-Network/dq/pkg/eventrepo"
@@ -47,14 +49,14 @@ type App struct {
 	// it instead of opening a second duck.Service + S3 client in the same process
 	// (SR-9). Owned by this App — Cleanup closes it.
 	eventService eventrepo.EventService
-	// identityClient (may be nil) lets the gRPC fetch server scope reads to the
-	// token's own subject + verify cross-subject device links, the same way the
-	// GraphQL resolver does. Shared with the resolver.
-	identityClient identity.Client
 	// globalLimiter is the process-wide in-flight cap; the gRPC server shares
 	// it with the HTTP chain so both transports draw from ONE admission budget
 	// in front of the one DuckDB pool (H11).
 	globalLimiter *limits.GlobalLimiter
+	// eraChecker refuses tokens whose control era has moved; the gRPC server
+	// shares it, and its cache, with the HTTP chain. Nil when DIRECTORY_URL
+	// is unset.
+	eraChecker *era.Checker
 }
 
 // New creates a new application.
@@ -102,30 +104,36 @@ func New(settings config.Settings) (*App, error) {
 		return nil, fmt.Errorf("couldn't create event service: %w", err)
 	}
 
-	var identityClient identity.Client
-	if settings.IdentityAPIURL != "" {
-		identityClient = identity.New(settings.IdentityAPIURL)
-	}
-
 	resolver := &graph.Resolver{
-		SignalRepo:     signalRepo,
-		EventService:   eventService,
-		IdentityClient: identityClient,
+		SignalRepo:   signalRepo,
+		EventService: eventService,
 	}
 
+	checker := &auth.Checker{}
 	cfg := graph.Config{Resolvers: resolver}
-	cfg.Directives.RequiresVehicleToken = auth.NewVehicleTokenCheck()
-	cfg.Directives.RequiresAllOfPrivileges = auth.AllOfPrivilegeCheck
-	cfg.Directives.RequiresOneOfPrivilege = auth.OneOfPrivilegeCheck
+	cfg.Directives.RequiresVehicleToken = checker.VehicleTokenCheck
+	cfg.Directives.RequiresAllOfPrivileges = checker.AllOfPrivilegeCheck
+	cfg.Directives.RequiresOneOfPrivilege = checker.OneOfPrivilegeCheck
 	cfg.Directives.IsSignal = noOp
 	cfg.Directives.HasAggregation = noOp
 
 	es := graph.NewExecutableSchema(cfg)
 	gqlSrv := newServer(es)
 
-	jwtMiddleware, err := auth.NewJWTMiddleware(settings.TokenExchangeIssuer, settings.TokenExchangeJWTKeySetURL)
+	jwtMiddleware, err := auth.NewJWTMiddleware(settings.TokenExchangeIssuer, settings.TokenExchangeJWTKeySetURL, settings.Audience())
 	if err != nil {
 		return nil, fmt.Errorf("couldn't create JWT middleware: %w", err)
+	}
+	// Every access token is bound to the caller's DPoP key; the proof is
+	// checked once the token has been validated and before anything reads it.
+	dpopMiddleware := auth.NewDPoPMiddleware(settings.PublicBaseURL, dpop.NewVerifier())
+	// Each grant carries the vehicle's control era; once a sale or a
+	// revoke-since moves it, the token is refused (token_stale).
+	var eraChecker *era.Checker
+	if settings.DirectoryURL != "" {
+		eraChecker = era.NewChecker(client.New(settings.DirectoryURL), settings.RequireGrantEra, &logger)
+	} else {
+		logger.Warn().Msg("DIRECTORY_URL unset: grant eras are not checked")
 	}
 
 	limiter, err := limits.New(settings.MaxRequestDuration)
@@ -152,9 +160,12 @@ func New(settings config.Settings) (*App, error) {
 				globalLimiter.Middleware(
 					limiter.AddRequestTimeout(
 						jwtMiddleware.CheckJWT(
-							concLimiter.Middleware(subjectKey)(
-								authLoggerMiddleware(
-									auth.AddClaimHandler(inner),
+							dpopMiddleware(
+								concLimiter.Middleware(subjectKey)(
+									authLoggerMiddleware(
+										// After the JWT and DPoP checks, so only bound tokens reach it.
+										auth.AddClaimHandler(auth.NewEraMiddleware(eraChecker)(inner)),
+									),
 								),
 							),
 						),
@@ -176,19 +187,27 @@ func New(settings config.Settings) (*App, error) {
 
 	var readyCheck func(context.Context) error
 	if duckSvc != nil {
+		// Sustained NotReady exits the process (#21): liveness always passes, so a
+		// query pod poisoned by the din-maintenance/inlined-data collision would
+		// otherwise park Running-but-NotReady until manual deletion.
+		probe := exitOnSustainedFailure(duckReadiness(duckSvc), readySustainedFailureExit, func(err error) {
+			logger.Fatal().Err(err).Dur("window", readySustainedFailureExit).
+				Msg("readiness failing for the whole window; exiting so the pod supervisor restarts with a fresh DuckDB instance")
+		})
 		// Wrap so query load can't flip a healthy pod to NotReady and cascade (CHD review).
-		readyCheck = loadTolerantReadiness(duckReadiness(duckSvc), readyCacheTTL, readyGraceWindow)
+		readyCheck = loadTolerantReadiness(probe, readyCacheTTL, readyGraceWindow)
 	}
 
 	ok = true // App now owns backendCleanup + stopMaterializer; disarm the deferred cleanup
 	return &App{
-		Handler:        authChain(gqlSrv),
-		MCPHandler:     authChain(mcpHandler),
-		readyCheck:     readyCheck,
-		eventService:   eventService,
-		identityClient: identityClient,
-		globalLimiter:  globalLimiter,
-		cleanup:        cleanup,
+		// CORS outside the chain: a browser's preflight carries no token.
+		Handler:       CORS(settings.CORSOrigins())(authChain(gqlSrv)),
+		MCPHandler:    authChain(mcpHandler),
+		readyCheck:    readyCheck,
+		eventService:  eventService,
+		globalLimiter: globalLimiter,
+		eraChecker:    eraChecker,
+		cleanup:       cleanup,
 	}, nil
 }
 
@@ -208,7 +227,7 @@ func noOp(ctx context.Context, obj interface{}, next graphql.Resolver) (res inte
 // in the same process (SR-9). The App owns that backend, so there is no separate
 // cleanup to return.
 func CreateGRPCServer(logger *zerolog.Logger, application *App, settings config.Settings) (*grpc.Server, error) {
-	rpcServer := rpc.NewServer(application.eventService, application.identityClient)
+	rpcServer := rpc.NewServer(application.eventService)
 
 	grpcPanic := metrics.GRPCPanicker{Logger: logger}
 	interceptors := []grpc.UnaryServerInterceptor{
@@ -230,7 +249,7 @@ func CreateGRPCServer(logger *zerolog.Logger, application *App, settings config.
 	// rejections are still logged and a panic in validation is contained.
 	if settings.TokenExchangeIssuer != "" {
 		authInterceptor, err := auth.NewGRPCFetchAuthInterceptor(
-			settings.TokenExchangeIssuer, settings.TokenExchangeJWTKeySetURL, settings.FetchGRPCRequireJWT, logger)
+			settings.TokenExchangeIssuer, settings.TokenExchangeJWTKeySetURL, settings.Audience(), settings.FetchGRPCRequireJWT, application.eraChecker, logger)
 		if err != nil {
 			return nil, fmt.Errorf("creating fetch gRPC auth interceptor: %w", err)
 		}
@@ -281,6 +300,9 @@ func newServer(es graphql.ExecutableSchema) *handler.Server {
 	srv.Use(extension.FixedComplexityLimit(100))
 	srv.Use(extension.Introspection{})
 	srv.Use(gqlmetrics.Tracer{})
+	// Per-root-field counts and latency; the shared Tracer above is not labelled
+	// by field, so it cannot say which query is slow or how often it runs.
+	srv.Use(rootFieldMetrics{})
 	srv.SetErrorPresenter(errorhandler.ErrorPresenter)
 
 	return srv
