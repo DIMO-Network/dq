@@ -98,7 +98,7 @@ MATERIALIZER_ENABLED=true \
 go run ./cmd/dq
 ```
 
-A catalog file that dq on DuckDB 2.0 has opened once can't be opened again by DuckDB 1.5 (din, or an older dq): 2.0 rewrites the file at its own storage version. `DUCKLAKE_VERSION` keeps only a Postgres catalog readable by 1.5.
+Once dq on DuckDB 2.0 has written to a catalog file, DuckDB 1.5 (din, or an older dq) can't use it again: 2.0 writes the `.ducklake` file in its own storage format, so 1.5 either refuses to open it or, until 2.0 checkpoints it, opens it and silently misses 2.0's writes. `DUCKLAKE_VERSION` keeps only a Postgres catalog usable by 1.5.
 
 **Local dev:** the whole query surface — signals, events, raw, segments, and the eventrepo fetch path — is served from DuckLake (the catalog plus S3, or entirely from a local catalog + parquet). The fastest way to see the full parse-on-read path run with zero infra is the test suite, which exercises raw bundles → materializer → DuckDB → real GraphQL execution end to end:
 

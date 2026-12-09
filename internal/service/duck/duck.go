@@ -248,10 +248,13 @@ func bootstrapQueries(cfg Config) []string {
 // Postgres catalog, existing or freshly created (dev wipe, a new environment),
 // attachable by din and by any dq still on DuckDB 1.5 during a rollout.
 //
-// The pin protects Postgres catalogs only. A local file catalog (the .ducklake
-// file and its .progress.db meta file) is itself a DuckDB database file, and
-// DuckDB 2.0 rewrites it at 2.0's storage version, so after one 2.0 run DuckDB
-// 1.5 can no longer open it, whatever DUCKLAKE_VERSION says.
+// The pin protects Postgres catalogs only. A local file catalog keeps its
+// metadata in a .ducklake file, itself a DuckDB database, and DuckDB 2.0's
+// ducklake extension writes that file in 2.0's storage format. DuckDB 1.5 can't
+// open a .ducklake file 2.0 created or has checkpointed, and before that
+// checkpoint it opens the file but silently misses the changes 2.0 left in its
+// WAL. So a file catalog is one-way once a DuckDB 2.0 process has written to it,
+// whatever DUCKLAKE_VERSION says.
 //
 // The pin is also a guard after migration: attaching a 1.1 catalog while
 // requesting 1.0 fails at boot ("Cannot downgrade"), and requesting 1.1 on a 1.0
