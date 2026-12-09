@@ -4,6 +4,8 @@ package config
 import (
 	"encoding/base64"
 	"fmt"
+	"net/url"
+	"strings"
 )
 
 // Settings contains the application config.
@@ -27,12 +29,35 @@ type Settings struct {
 	MaxConcurrentRequests     int    `yaml:"MAX_CONCURRENT_REQUESTS"`
 	TokenExchangeJWTKeySetURL string `yaml:"TOKEN_EXCHANGE_JWK_KEY_SET_URL"`
 	TokenExchangeIssuer       string `yaml:"TOKEN_EXCHANGE_ISSUER_URL"`
+	// TokenAudience is the aud an access token must carry to be accepted here.
+	// Empty means "dq", which is what dauth's /exchange mints by default.
+	TokenAudience string `yaml:"TOKEN_AUDIENCE"`
+	// PublicBaseURL is the origin clients address dq at (e.g.
+	// https://dq.dimo.zone), used to check the DPoP proof's htu when dq sits
+	// behind a proxy. Empty uses the request's own scheme and host.
+	PublicBaseURL string `yaml:"PUBLIC_BASE_URL"`
+	// CORSAllowedOrigins are the browser origins allowed to call /query
+	// (comma-separated, e.g. "https://login.dev.dimo.org,http://localhost:3000"),
+	// each exactly as a browser sends Origin. dq answers their preflights itself
+	// and lets them read its responses. Empty sends no CORS headers, leaving
+	// CORS to whatever sits in front of dq, as before.
+	CORSAllowedOrigins string `yaml:"CORS_ALLOWED_ORIGINS"`
 	// FetchGRPCRequireJWT makes a valid DIMO JWT mandatory on the fetch gRPC port.
 	// The interceptor always rejects an *invalid* token; this flag controls
 	// whether a *missing* one is rejected too. Default false eases rollout (admit
 	// callers until they send a token); set true once callers are updated. Pair
 	// with the NetworkPolicy — the fetch RPCs return any subject's raw data.
 	FetchGRPCRequireJWT bool `yaml:"FETCH_GRPC_REQUIRE_JWT"`
+	// DirectoryURL is the did-directory dq reads vehicles' control state from
+	// (GET /:did/control), to refuse a token whose grant era the vehicle has
+	// left: 401 token_stale after a sale, a revoke-since or a tombstone. Each
+	// vehicle's state is cached for 5 seconds. Empty disables the check.
+	DirectoryURL string `yaml:"DIRECTORY_URL"`
+	// RequireGrantEra refuses (token_stale) a grant that carries no era.
+	// Default false while tokens minted before dauth stamped eras are still
+	// live; turn it on 2 hours after the last dauth replica that stamps eras
+	// ships, once dq_token_era_missing_total stays at zero.
+	RequireGrantEra bool `yaml:"REQUIRE_GRANT_ERA"`
 	// BlobBucket is the S3 bucket holding externalized cloudevent payloads (large
 	// blobs din writes); dq presigns/downloads from it. Same bucket as din's
 	// BLOB_BUCKET (the lake parquet lives separately at DUCKLAKE_DATA_PATH).
@@ -53,8 +78,6 @@ type Settings struct {
 	// paths against the same store — only set DUCKDB_S3_ENDPOINT when the lake store
 	// differs from the blob store.
 	S3Endpoint string `yaml:"S3_ENDPOINT"`
-	// Identity API for device→vehicle DID resolution
-	IdentityAPIURL string `yaml:"IDENTITY_API_URL"`
 	// DuckLakeCatalogDSN is the shared DuckLake catalog (Postgres DSN in
 	// prod, a catalog file path for single-node). Required for the query fleet
 	// and when the DuckLake materializer is enabled.
@@ -232,6 +255,37 @@ type Settings struct {
 	SyntheticNFTAddress   string `yaml:"SYNTHETIC_NFT_ADDRESS"`
 }
 
+// Audience is the access token audience dq checks: TOKEN_AUDIENCE, or "dq".
+func (s *Settings) Audience() string {
+	if s.TokenAudience != "" {
+		return s.TokenAudience
+	}
+	return "dq"
+}
+
+// CORSOrigins splits CORS_ALLOWED_ORIGINS into its origins, dropping blanks.
+func (s *Settings) CORSOrigins() []string {
+	var out []string
+	for o := range strings.SplitSeq(s.CORSAllowedOrigins, ",") {
+		if o = strings.TrimSpace(o); o != "" {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// isOrigin reports whether o is an origin as a browser sends it:
+// lowercase scheme://host[:port], with no path, query, trailing slash or
+// wildcard. The CORS check compares Origin to the list exactly, so anything
+// else would silently never match.
+func isOrigin(o string) bool {
+	u, err := url.Parse(o)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return false
+	}
+	return o == u.Scheme+"://"+u.Host && o == strings.ToLower(o) && !strings.Contains(o, "*")
+}
+
 // LakeS3Endpoint is the S3 endpoint DuckDB's httpfs uses for the DuckLake data
 // path (DUCKLAKE_DATA_PATH). It prefers the explicit DUCKDB_S3_ENDPOINT but
 // falls back to S3Endpoint so a single S3_ENDPOINT configures both the aws-sdk
@@ -266,6 +320,11 @@ func (s *Settings) Validate() error {
 		// Must be base64 of exactly 32 bytes (AES-256) and match din's key.
 		if key, err := base64.StdEncoding.DecodeString(s.BlobEncryptionKey); err != nil || len(key) != 32 {
 			return fmt.Errorf("BLOB_ENCRYPTION_KEY must be base64 of exactly 32 bytes (AES-256)")
+		}
+	}
+	for _, o := range s.CORSOrigins() {
+		if !isOrigin(o) {
+			return fmt.Errorf("CORS_ALLOWED_ORIGINS entries must be lowercase scheme://host[:port] with no path, trailing slash or wildcard, as a browser sends Origin; got %q", o)
 		}
 	}
 	return nil

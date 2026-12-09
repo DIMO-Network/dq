@@ -7,6 +7,7 @@ import (
 
 	"github.com/99designs/gqlgen/graphql"
 	"github.com/DIMO-Network/dq/internal/graph/model"
+	"github.com/DIMO-Network/dq/internal/repositories"
 	"github.com/DIMO-Network/model-garage/pkg/vss"
 )
 
@@ -113,6 +114,50 @@ func latestArgsFromContext(ctx context.Context, did string, filter *model.Signal
 	return &latestArgs, nil
 }
 
+// Field names of the LatestSignals type that select a signal by name.
+const (
+	latestNumberField   = "number"
+	latestStringField   = "string"
+	latestLocationField = "location"
+)
+
+// latestByNameArgsFromContext creates latest signals arguments from the number,
+// string and location selections of a latestSignals query, so that every selected
+// name is fetched at once. Names the caller may not read are left out; their field
+// resolvers report the error.
+func latestByNameArgsFromContext(ctx context.Context, repo *repositories.Repository, did string, filter *model.SignalFilter) (*model.LatestSignalsArgs, error) {
+	latestArgs := model.LatestSignalsArgs{
+		SignalArgs: model.SignalArgs{
+			Subject: did,
+			Filter:  filter,
+		},
+		SignalNames:         make(map[string]struct{}),
+		LocationSignalNames: make(map[string]struct{}),
+	}
+	parentCtx := graphql.GetFieldContext(ctx)
+	for _, field := range graphql.CollectFieldsCtx(ctx, nil) {
+		switch field.Name {
+		case model.LastSeenField:
+			latestArgs.IncludeLastSeen = true
+		case latestNumberField, latestStringField, latestLocationField:
+			child, err := parentCtx.Child(ctx, field)
+			if err != nil {
+				return nil, fmt.Errorf("failed to get child field: %w", err)
+			}
+			name, _ := child.Args["name"].(string)
+			if !canReadSignal(ctx, repo, did, name) {
+				continue
+			}
+			if field.Name == latestLocationField {
+				latestArgs.LocationSignalNames[storedLocationName(name)] = struct{}{}
+			} else {
+				latestArgs.SignalNames[name] = struct{}{}
+			}
+		}
+	}
+	return &latestArgs, nil
+}
+
 // getIntervalMicroseconds parses the interval string and returns the number
 // of microseconds the interval contains.
 //
@@ -133,4 +178,13 @@ func isSignal(field graphql.CollectedField) bool {
 // hasAggregations checks if the field has the hasAggregation directive.
 func hasAggregations(field graphql.CollectedField) bool {
 	return field.Definition.Directives.ForName("hasAggregation") != nil
+}
+
+// storedLocationName maps a name given to the location field to the name its rows
+// are stored under. Only the derived approximate location differs.
+func storedLocationName(name string) string {
+	if name == model.ApproximateCoordinatesField {
+		return vss.FieldCurrentLocationCoordinates
+	}
+	return name
 }
