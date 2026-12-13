@@ -24,8 +24,8 @@ podDisruptionBudget:
   # Single writer — don't keep a replica available across disruptions.
   minAvailable: 0
 
-# Not a public API: only the decode loop + /metrics + /ready. No ingress.
-ingress:
+# Not a public API: only the decode loop + /metrics + /ready. No route.
+route:
   enabled: false
 
 # The materializer-liveness alert (DQMaterializerDown) only makes sense here,

@@ -61,22 +61,15 @@ env:
   # Turn on once dq_token_era_missing_total has not moved for longer than the
   # longest token lifetime (2 hours): no live token is then without an era.
   REQUIRE_GRANT_ERA: 'false'
-ingress:
-  enabled: true
-  className: nginx
-  annotations:
-    nginx.ingress.kubernetes.io/auth-tls-secret: ingress/cf-origin-ca
-    nginx.ingress.kubernetes.io/auth-tls-verify-client: 'on'
-    nginx.ingress.kubernetes.io/enable-cors: 'true'
-    nginx.ingress.kubernetes.io/cors-allow-origin: https://app.dimo.zone, https://admin.team.dimo.zone
-    nginx.ingress.kubernetes.io/limit-rps: '50'
-    external-dns.alpha.kubernetes.io/hostname: dq.dimo.zone
-  hosts:
-    - host: dq.dimo.zone
-      paths:
-        - path: /
-          pathType: ImplementationSpecific
-  tls: []
+# Public entry on the shared Gateway (templates/httproute.yaml).
+route:
+  hostnames:
+  - dq.dimo.zone
+  cors:
+    allowOrigins:
+    - https://app.dimo.zone
+    - https://admin.team.dimo.zone
+    allowCredentials: true
 # DuckLake query fleet (CHD-20). DuckDB scans are CPU+memory heavy and spill to
 # DUCKDB_TEMP_DIRECTORY; 1 CPU / 1Gi OOM-killed before spilling. Sized for the
 # ducklake target — see DUCKDB_MEMORY_LIMIT above (≈75% of the memory limit).
