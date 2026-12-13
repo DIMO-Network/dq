@@ -69,6 +69,9 @@ type DuckLakeMaterializer struct {
 	// a dq that booted before din doesn't log every poll (S8). Single-writer, so
 	// unsynchronized like the progress fields.
 	lastRawMissingLog time.Time
+	// erasures is meta.din_erasures as of the current pass (loadErasures); rows
+	// of those subjects are not materialized. Single-writer, unsynchronized.
+	erasures erasureSet
 
 	// backfillMode tunes the writer for a large one-time catch-up: it skips the
 	// cross-batch dedup anti-join on insert (a clean historical load carries no
@@ -739,6 +742,9 @@ func (m *DuckLakeMaterializer) RunOnce(ctx context.Context, dec eventDecoder) (i
 		m.logRawEventsMissing()
 		return 0, nil
 	}
+	if _, err := m.loadErasures(ctx); err != nil {
+		return 0, err
+	}
 	cur, err := m.cursor(ctx)
 	if err != nil {
 		return 0, err
@@ -1175,6 +1181,9 @@ func (m *DuckLakeMaterializer) readDeltaWindow(ctx context.Context, from, to int
 	if rerr := rows.Err(); rerr != nil {
 		return nil, rawRowKey{}, 0, rerr
 	}
+	// Erased rows are dropped after last/got are recorded (the cursor and
+	// empty-span logic count them) and before their blobs are fetched.
+	out, blobKeys = m.erasures.filterRaw(out, blobKeys)
 	resolved, berr := m.resolveBlobs(ctx, out, blobKeys)
 	if berr != nil {
 		return nil, rawRowKey{}, 0, berr
@@ -1261,6 +1270,7 @@ func (m *DuckLakeMaterializer) nextWindow(ctx context.Context, from, to int64, a
 		decodeStart := time.Now()
 		d := dec.decodeEvents(ctx, resolved)
 		phaseSeconds.WithLabelValues("decode").Observe(time.Since(decodeStart).Seconds())
+		m.erasures.filterDecoded(d)
 		appendDecoded(win, d)
 		c.signalRows += d.signalCount
 		c.eventRows += d.eventCount
@@ -1480,6 +1490,7 @@ func (m *DuckLakeMaterializer) scanAndResolveRaw(ctx context.Context, query, err
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	out, blobKeys = m.erasures.filterRaw(out, blobKeys)
 	return m.resolveBlobs(ctx, out, blobKeys)
 }
 
@@ -1508,6 +1519,9 @@ func (m *DuckLakeMaterializer) BackfillTimeRange(ctx context.Context, dec eventD
 	if !from.Before(to) {
 		return 0, fmt.Errorf("backfill range is empty or inverted: from %s must be before to %s", from, to)
 	}
+	if _, err := m.loadErasures(ctx); err != nil {
+		return 0, err
+	}
 	events, err := m.readRawByTime(ctx, from, to)
 	if err != nil {
 		return 0, err
@@ -1516,6 +1530,7 @@ func (m *DuckLakeMaterializer) BackfillTimeRange(ctx context.Context, dec eventD
 		return 0, nil
 	}
 	decoded := dec.decodeEvents(ctx, events)
+	m.erasures.filterDecoded(decoded)
 	dedupClampedBatch(decoded)
 	if err := m.backfillWrite(ctx, decoded); err != nil {
 		return 0, err

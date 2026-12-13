@@ -1,0 +1,131 @@
+package materializer
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+
+	"github.com/DIMO-Network/cloudevent"
+)
+
+// erasureSet is the hard-deleted cars din recorded in meta.din_erasures:
+// subject -> the instant the final era began. A nil time means the final era is
+// the genesis era, so the subject's whole history is erased.
+type erasureSet map[string]*time.Time
+
+// rawErased reports whether a raw row of subject at envelope time t is erased.
+func (s erasureSet) rawErased(subject string, t time.Time) bool {
+	return s.erased(subject, t)
+}
+
+// decodedErased reports whether a decoded row of subject at payload timestamp
+// ts is erased (decoded rows are served by the payload "timestamp").
+func (s erasureSet) decodedErased(subject string, ts time.Time) bool {
+	return s.erased(subject, ts)
+}
+
+func (s erasureSet) erased(subject string, t time.Time) bool {
+	if len(s) == 0 {
+		return false
+	}
+	from, ok := s[subject]
+	if !ok {
+		return false
+	}
+	return from == nil || !t.Before(*from)
+}
+
+// loadErasures reads meta.din_erasures into m.erasures. A missing table (din
+// not erasing, or not yet run) is an empty set. Called once per pass on the
+// single decode goroutine.
+func (m *DuckLakeMaterializer) loadErasures(ctx context.Context) (erasureSet, error) {
+	set := erasureSet{}
+	exists, err := m.tableExists(ctx, "meta", "din_erasures")
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		m.erasures = set
+		return set, nil
+	}
+	rows, err := m.db.QueryContext(ctx, `SELECT subject, hard_deleted_from FROM meta.din_erasures`)
+	if err != nil {
+		return nil, fmt.Errorf("reading meta.din_erasures: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck
+	for rows.Next() {
+		var subject string
+		var from sql.NullTime
+		if err := rows.Scan(&subject, &from); err != nil {
+			return nil, fmt.Errorf("scanning meta.din_erasures: %w", err)
+		}
+		if !from.Valid {
+			set[subject] = nil
+			continue
+		}
+		t := from.Time.UTC()
+		// Several rows for one subject (should not happen): keep the earliest
+		// bound, nil (everything) winning.
+		if prev, ok := set[subject]; ok && (prev == nil || prev.Before(t)) {
+			continue
+		}
+		set[subject] = &t
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	m.erasures = set
+	return set, nil
+}
+
+// filterRaw drops erased raw rows, keeping rows and blobKeys aligned.
+func (s erasureSet) filterRaw(events []cloudevent.RawEvent, blobKeys []string) ([]cloudevent.RawEvent, []string) {
+	if len(s) == 0 {
+		return events, blobKeys
+	}
+	outE := events[:0]
+	outK := blobKeys[:0]
+	for i := range events {
+		if s.rawErased(events[i].Subject, events[i].Time) {
+			continue
+		}
+		outE = append(outE, events[i])
+		outK = append(outK, blobKeys[i])
+	}
+	return outE, outK
+}
+
+// filterDecoded drops erased decoded rows from a batch, adjusting the counts.
+func (s erasureSet) filterDecoded(d *decodedBatch) {
+	if len(s) == 0 || d == nil {
+		return
+	}
+	var dropS, dropE int
+	d.signals, dropS = keepSignals(s, d.signals)
+	d.clampedSignals, _ = keepSignals(s, d.clampedSignals)
+	d.events, dropE = keepEvents(s, d.events)
+	d.clampedEvents, _ = keepEvents(s, d.clampedEvents)
+	d.signalCount -= dropS
+	d.eventCount -= dropE
+}
+
+func keepSignals(s erasureSet, rows []SignalRow) ([]SignalRow, int) {
+	out := rows[:0]
+	for i := range rows {
+		if !s.decodedErased(rows[i].Subject, rows[i].Timestamp) {
+			out = append(out, rows[i])
+		}
+	}
+	return out, len(rows) - len(out)
+}
+
+func keepEvents(s erasureSet, rows []EventRow) ([]EventRow, int) {
+	out := rows[:0]
+	for i := range rows {
+		if !s.decodedErased(rows[i].Subject, rows[i].Timestamp) {
+			out = append(out, rows[i])
+		}
+	}
+	return out, len(rows) - len(out)
+}
