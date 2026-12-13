@@ -115,3 +115,42 @@ func TestMaterializer_NoErasureTable(t *testing.T) {
 	assert.Equal(t, 2, countSpeed(t, db, s, time.Time{}))
 	assert.Equal(t, 1, countSpeed(t, db, r, time.Time{}))
 }
+
+// din may create meta.din_erasures after dq attached; the postgres extension
+// caches its table list, so the table must be read by name.
+func TestDuckLakePostgres_ErasureTableCreatedAfterAttach(t *testing.T) {
+	dsn := pgCatalogDSN(t)
+	ctx := context.Background()
+	dataPath := t.TempDir()
+	subject := fmt.Sprintf("did:erc721:137:%s:56", vehicleNFT.Hex())
+	day := time.Now().UTC().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+
+	svc := newPGLakeService(t, dsn, dataPath)
+	db := svc.DB()
+	for _, q := range []string{
+		"DROP TABLE IF EXISTS meta.din_erasures",
+		"DROP TABLE IF EXISTS lake.signals", "DROP TABLE IF EXISTS lake.events",
+		"DROP TABLE IF EXISTS lake.ingest_progress", "DROP TABLE IF EXISTS lake.raw_events",
+		`CREATE TABLE lake.raw_events (subject VARCHAR, "time" TIMESTAMP WITH TIME ZONE, type VARCHAR,
+			id VARCHAR, source VARCHAR, producer VARCHAR, data_content_type VARCHAR, data_version VARCHAR,
+			extras VARCHAR, data VARCHAR, data_base64 BLOB, data_index_key VARCHAR, voids_id VARCHAR)`,
+	} {
+		_, err := db.ExecContext(ctx, q)
+		require.NoError(t, err, q)
+	}
+	_, runner := newRunner(t, db)
+
+	seedRawStatus(t, db, "pge-1", subject, day.Add(time.Hour), speedAt(day.Add(time.Hour), 10))
+	require.Equal(t, 1, drainRunner(t, ctx, runner))
+
+	// A second connection (din) creates the table after dq attached.
+	other := newPGLakeService(t, dsn, dataPath)
+	createErasures(t, other.DB())
+	_, err := other.DB().ExecContext(ctx, `INSERT INTO meta.din_erasures VALUES (?, ?)`, subject, day)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = other.DB().ExecContext(ctx, "DROP TABLE IF EXISTS meta.din_erasures") })
+
+	seedRawStatus(t, db, "pge-2", subject, day.Add(2*time.Hour), speedAt(day.Add(2*time.Hour), 20))
+	require.Equal(t, 1, drainRunner(t, ctx, runner))
+	assert.Equal(t, 1, countSpeed(t, db, subject, time.Time{}), "post-erasure row skipped")
+}

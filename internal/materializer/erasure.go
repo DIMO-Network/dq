@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/DIMO-Network/cloudevent"
@@ -41,16 +42,15 @@ func (s erasureSet) erased(subject string, t time.Time) bool {
 // single decode goroutine.
 func (m *DuckLakeMaterializer) loadErasures(ctx context.Context) (erasureSet, error) {
 	set := erasureSet{}
-	exists, err := m.tableExists(ctx, "meta", "din_erasures")
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		m.erasures = set
-		return set, nil
-	}
+	// Read by name, not via duckdb_tables(): the postgres extension caches its
+	// table list, so a table din creates after dq attached stays invisible to
+	// duckdb_tables() until restart, while a by-name read finds it at once.
 	rows, err := m.db.QueryContext(ctx, `SELECT subject, hard_deleted_from FROM meta.din_erasures`)
 	if err != nil {
+		if isMissingErasureTable(err) {
+			m.erasures = set
+			return set, nil
+		}
 		return nil, fmt.Errorf("reading meta.din_erasures: %w", err)
 	}
 	defer rows.Close() //nolint:errcheck
@@ -77,6 +77,11 @@ func (m *DuckLakeMaterializer) loadErasures(ctx context.Context) (erasureSet, er
 	}
 	m.erasures = set
 	return set, nil
+}
+
+// isMissingErasureTable matches DuckDB's Catalog Error for the absent table.
+func isMissingErasureTable(err error) bool {
+	return strings.Contains(err.Error(), "Table with name din_erasures does not exist")
 }
 
 // filterRaw drops erased raw rows, keeping rows and blobKeys aligned.
