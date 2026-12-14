@@ -846,14 +846,16 @@ func TestNotFoundRereadForEraGrant(t *testing.T) {
 	assert.Equal(t, 2, r.callCount())
 }
 
-// An erasable chain: the car was sold twice, the first transfer erasable, so
-// the hard delete reaches back to era 1's start and covers eras 1 and 2, never
-// era 0.
+// An erasable chain: the car was sold twice, the first sale protected and the
+// second erasable, so the hard delete walks back across the second sale to
+// era 1, stops at the era the protected sale opened, and covers eras 1 and 2,
+// never era 0.
 func TestEra_ErasableChainRefusesSellerEraGrant(t *testing.T) {
 	first, second := sale.Add(-time.Hour), sale
 	st := tombstoned(closedAt, true, first, second)
-	// A transfer(erasable) opened era 1 and era 2 was opened by a revoke_since,
-	// so the walk stops at era 0.
+	// A protected transfer opened era 1 and an erasable one (a revoke_since
+	// would do the same) opened era 2, so the walk stops at era 1:
+	// hardDeletedFrom is era 1's start.
 	st.HardDeletedFrom = &first
 
 	require.Error(t, refuseHardDeletedEra(car, st, 1))
