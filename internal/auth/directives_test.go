@@ -192,3 +192,34 @@ func TestAbilityChecks(t *testing.T) {
 		assert.ErrorContains(t, err, "no subject in scope")
 	})
 }
+
+// summary:read is the buyer's view of the seller's years: a summary endpoint
+// reads it, data reads never do. A token holding only it reads nothing.
+func TestVehicleTokenCheck_SummaryOnlyTokenReadsNothing(t *testing.T) {
+	c := &Checker{}
+	tok := &tokenclaims.Token{Grants: []tokenclaims.Grant{{
+		Subject: carA, Abilities: []string{"summary:read"},
+		Windows: tokenclaims.Windows{{Start: ts("2026-01-01T00:00:00Z"), End: ts("2026-02-01T00:00:00Z")}},
+	}}}
+	// signals, dataSummary and availableSignals all carry @requiresVehicleToken.
+	for name, args := range map[string]map[string]any{
+		"signals":          {"subject": carA, "from": *ts("2026-01-05T00:00:00Z"), "to": *ts("2026-01-10T00:00:00Z")},
+		"dataSummary":      {"subject": carA},
+		"availableSignals": {"subject": carA},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, _ := ctxFor(tok, args, false)
+			_, err := c.VehicleTokenCheck(ctx, nil, pass)
+			assert.ErrorContains(t, err, "no data abilities")
+		})
+	}
+	t.Run("alongside telemetry:read it adds no coverage", func(t *testing.T) {
+		both := &tokenclaims.Token{Grants: append([]tokenclaims.Grant{{
+			Subject: carA, Abilities: []string{tokenclaims.AbilityTelemetryRead},
+			Windows: tokenclaims.Windows{{Start: ts("2026-03-01T00:00:00Z"), End: ts("2026-04-01T00:00:00Z")}},
+		}}, tok.Grants...)}
+		ctx, _ := ctxFor(both, map[string]any{"subject": carA, "from": *ts("2026-01-05T00:00:00Z"), "to": *ts("2026-01-10T00:00:00Z")}, false)
+		_, err := c.VehicleTokenCheck(ctx, nil, pass)
+		assert.ErrorContains(t, err, "covers nothing")
+	})
+}

@@ -212,13 +212,24 @@ func (c *Checker) check(ctx context.Context, tok *tokenclaims.Token, subject, ab
 	return nil
 }
 
+// abilitySummaryRead is the buyer's summary of the seller's years (dauth #37).
+// It is not data coverage: nothing here serves a summary endpoint yet, so a
+// token holding only it reads nothing, and its windows never widen another
+// ability's.
+const abilitySummaryRead = "summary:read"
+
 // windowedCoverage unions the windows of every windowed ability the token
-// holds for subject; nil when it holds none, which leaves nothing to clamp by.
+// holds for subject, summary:read aside; nil when it holds none, which leaves
+// nothing to clamp by.
 func windowedCoverage(tok *tokenclaims.Token, subject string) tokenclaims.Windows {
 	var abilities []string
 	for _, g := range tok.Grants {
 		if g.Subject == subject && g.Windows != nil {
-			abilities = append(abilities, g.Abilities...)
+			for _, a := range g.Abilities {
+				if a != abilitySummaryRead {
+					abilities = append(abilities, a)
+				}
+			}
 		}
 	}
 	if len(abilities) == 0 {

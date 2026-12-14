@@ -7,9 +7,10 @@
 // the vehicle's control state from the directory, cached for CacheTTL, for
 // every subject in the token, and decides its grants by these rules, in order:
 //
-//  1. The car is hard-deleted: a grant in the final era is stale, whatever
+//  1. The car is hard-deleted: a grant in any era the delete covers (the final
+//     era and the eras back to hardDeletedFrom) is stale, whatever
 //     REQUIRE_GRANT_ERA says. Grants without an era keep only their windows
-//     before hardDeletedFrom, the final era's start, and lose their live
+//     before hardDeletedFrom, where the deleted history starts, and lose their live
 //     abilities; with no hardDeletedFrom (hard from genesis) they are stale.
 //  2. The grant carries an era: it must be the era in force now. The checker
 //     uses EraAt, never State.Current: a transfer's effectiveAt may lie up to
@@ -283,16 +284,38 @@ func judgeEra(subject string, st *control.State, e *control.Era, grantEra uint64
 }
 
 // refuseHardDeletedEra is rule 1 for a grant that carries an era: on a
-// hard-deleted car, the final era is refused for everybody, its controller
-// included, even before the tombstone's effectiveAt. A token minted after a
+// hard-deleted car, every era the hard delete covers is refused for everybody,
+// its controller included, even before the tombstone's effectiveAt. The final
+// era is always covered; the delete reaches back through eras opened by a
+// revoke-since or an erasable sale, to hardDeletedFrom. A token minted after a
 // sale for the seller's retained history carries the buyer's era, the final
 // one, and is refused here too; once the host leaves the era out, the seller's
 // history is served by rule 1 for grants without one.
 func refuseHardDeletedEra(subject string, st *control.State, grantEra uint64) error {
-	if e := st.HardDeletedEra(); e != nil && e.Number == grantEra {
+	if eraHardDeleted(st, grantEra) {
 		return fmt.Errorf("%w: %s was hard-deleted in era %d, the grant's", ErrStale, subject, grantEra)
 	}
 	return nil
+}
+
+// eraHardDeleted mirrors control.State.EraHardDeleted (did-directory #52);
+// replace with the library call once dq depends on a release that has it. It
+// reports whether the hard delete refuses era n: the car was hard-deleted and
+// either HardDeletedFrom is nil (the whole history) or era n has a start that
+// is not before HardDeletedFrom.
+func eraHardDeleted(st *control.State, n uint64) bool {
+	if st == nil || !st.HardDeleted {
+		return false
+	}
+	if st.HardDeletedFrom == nil {
+		return true
+	}
+	for i := range st.Eras {
+		if e := &st.Eras[i]; e.Number == n {
+			return e.Start != nil && !e.Start.Before(*st.HardDeletedFrom)
+		}
+	}
+	return false
 }
 
 // verifyEraless decides grants that carry no era: rules 1, 3 and 4 on the

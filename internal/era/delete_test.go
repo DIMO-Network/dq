@@ -845,3 +845,45 @@ func TestNotFoundRereadForEraGrant(t *testing.T) {
 	assert.Same(t, tok, got)
 	assert.Equal(t, 2, r.callCount())
 }
+
+// An erasable chain: the car was sold twice, the first transfer erasable, so
+// the hard delete reaches back to era 1's start and covers eras 1 and 2, never
+// era 0.
+func TestEra_ErasableChainRefusesSellerEraGrant(t *testing.T) {
+	first, second := sale.Add(-time.Hour), sale
+	st := tombstoned(closedAt, true, first, second)
+	// A transfer(erasable) opened era 1 and era 2 was opened by a revoke_since,
+	// so the walk stops at era 0.
+	st.HardDeletedFrom = &first
+
+	require.Error(t, refuseHardDeletedEra(car, st, 1))
+	require.Error(t, refuseHardDeletedEra(car, st, 2))
+	require.NoError(t, refuseHardDeletedEra(car, st, 0), "the era before hardDeletedFrom stays readable")
+
+	// Whole-history hard delete: every era is refused, the seller's included.
+	whole := tombstoned(closedAt, true, first, second)
+	whole.HardDeletedFrom = nil
+	for n := uint64(0); n <= 2; n++ {
+		err := refuseHardDeletedEra(car, whole, n)
+		require.ErrorIs(t, err, ErrStale, "era %d", n)
+	}
+	// And through judgeEra, even when the caller holds the seller's era in force.
+	err := judgeEra(car, whole, &whole.Eras[0], 0)
+	require.ErrorIs(t, err, ErrStale)
+}
+
+func TestEraHardDeleted(t *testing.T) {
+	from := sale
+	st := &control.State{HardDeleted: true, HardDeletedFrom: &from, Eras: []control.Era{
+		{Number: 0}, {Number: 1, Start: &from}, {Number: 2, Start: at(sale.Add(time.Hour))},
+	}}
+	assert.False(t, eraHardDeleted(st, 0), "genesis era is open at the front")
+	assert.True(t, eraHardDeleted(st, 1))
+	assert.True(t, eraHardDeleted(st, 2))
+	assert.False(t, eraHardDeleted(st, 9), "unknown era")
+	st.HardDeletedFrom = nil
+	assert.True(t, eraHardDeleted(st, 0))
+	st.HardDeleted = false
+	assert.False(t, eraHardDeleted(st, 0))
+	assert.False(t, eraHardDeleted(nil, 0))
+}

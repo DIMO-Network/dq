@@ -37,7 +37,7 @@ Each grant also carries `era`, the vehicle's control era the org host evaluated 
 
 A deleted car's tombstone ends its final era. dq reads the control state for grants without an era too, and applies the deletion, in this order:
 
-1. **Hard delete** (`hardDeleted`): a grant in the final era is `token_stale`, whatever `REQUIRE_GRANT_ERA` says. A grant without an era keeps only its windows before `hardDeletedFrom`, the final era's start, and loses its live abilities, so earlier owners' history is still served; with no `hardDeletedFrom` (hard from the genesis era) it is `token_stale`.
+1. **Hard delete** (`hardDeleted`): a grant in any era the delete covers is `token_stale`, whatever `REQUIRE_GRANT_ERA` says: the final era, and the eras back to `hardDeletedFrom` that a revoke-since or an erasable sale opened. A grant without an era keeps only its windows before `hardDeletedFrom`, where the deleted history starts, and loses its live abilities, so earlier owners' history is still served; with no `hardDeletedFrom` (hard from the genesis era) it is `token_stale`.
 2. **A grant with an era:** the era check above.
 3. **Soft delete:** a grant without an era, on a deactivated car with no era in force, in a token issued at or after the final era's end, keeps its windows up to that end and loses its live abilities.
 4. **Otherwise** a grant without an era is `token_stale` under `REQUIRE_GRANT_ERA`, and served unchecked without it.
