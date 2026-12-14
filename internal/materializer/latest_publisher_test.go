@@ -20,6 +20,8 @@ func (p *recordingPublisher) PublishLatest(_ context.Context, rows []SignalRow) 
 
 func (p *recordingPublisher) BatchSettled() { p.settled++ }
 
+func (p *recordingPublisher) EraseSubject(context.Context, string) error { return nil }
+
 // Clamped rows (scale review R3 #2) land in lake.signals at their clamped
 // timestamp like any other reading, so the latest-value cache that mirrors the
 // rollup must receive them too, in the same publish as the unclamped rows.

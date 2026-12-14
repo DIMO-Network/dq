@@ -36,7 +36,7 @@ func TestLatestKVExt_AllLatestAndAvailableServeMatchRollup(t *testing.T) {
 
 	mat, err := materializer.NewDuckLakeMaterializer(ctx, db, zerolog.Nop())
 	require.NoError(t, err)
-	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, nil, zerolog.Nop()))
+	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, db, nil, zerolog.Nop()))
 	mat.WithDailyRollup(materializer.DailyRollupOn, 0)
 	runner := materializer.New(materializer.Config{ChainID: 137, VehicleNFTAddress: vehicleNFT}, zerolog.Nop()).
 		WithDuckLake(mat)

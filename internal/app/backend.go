@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -326,7 +327,7 @@ func startDuckLakeMaterializer(settings *config.Settings, pollInterval time.Dura
 				return kvStore.ReconcileFromRollup(ctx, duckSvc.DB())
 			}, logger)
 		}
-		mat.WithLatestPublisher(NewLatestKVPublisher(kvStore, coverage, logger))
+		mat.WithLatestPublisher(NewLatestKVPublisher(kvStore, duckSvc.DB(), coverage, logger))
 		bootstrapKV = func(ctx context.Context) {
 			if err := kvStore.BootstrapFromRollup(ctx, duckSvc.DB(), settings.LatestKVForceBootstrap); err != nil {
 				// Non-fatal: live publishes heal active subjects; rerun with
@@ -399,6 +400,9 @@ func openLatestKV(settings *config.Settings, logger zerolog.Logger) (*latestkv.S
 // log+metric per the LatestPublisher contract (best-effort, never block decode).
 type latestKVPublisher struct {
 	store *latestkv.Store
+	// db is the materializer's catalog connection, which EraseSubject refolds
+	// an erased car's entry from (lake.signals_latest plus the tail).
+	db *sql.DB
 	// coverage, when set, learns every publish outcome. A failure means a
 	// subject may have reached the lake without reaching the bucket, which is
 	// precisely the case that must revoke authoritative-miss serving (dq#42).
@@ -407,10 +411,11 @@ type latestKVPublisher struct {
 	log      zerolog.Logger
 }
 
-// NewLatestKVPublisher wraps store as the materializer's LatestPublisher.
+// NewLatestKVPublisher wraps store as the materializer's LatestPublisher. db
+// is the materializer's catalog connection (an erasure refolds from it).
 // coverage may be nil (LATEST_KV_COVERAGE unset, or a publish-only caller).
-func NewLatestKVPublisher(store *latestkv.Store, coverage *latestkv.CoverageReporter, log zerolog.Logger) materializer.LatestPublisher {
-	return &latestKVPublisher{store: store, coverage: coverage, log: log}
+func NewLatestKVPublisher(store *latestkv.Store, db *sql.DB, coverage *latestkv.CoverageReporter, log zerolog.Logger) materializer.LatestPublisher {
+	return &latestKVPublisher{store: store, db: db, coverage: coverage, log: log}
 }
 
 // latestKVPublishTimeout caps one batch's KV publish. The publish runs on the
@@ -460,6 +465,39 @@ func (p *latestKVPublisher) BatchSettled() {
 	if p.coverage != nil {
 		p.coverage.ObserveBatchSettled()
 	}
+}
+
+// EraseSubject rebuilds an erased car's entry (materializer.LatestPublisher):
+// the key is deleted, then refolded from lake.signals_latest plus the tail,
+// which EraseDue has already recomputed without the erased rows. A no-op with
+// no store (KV writes off). Bounded like a publish, because it runs on the
+// decode goroutine and DeleteSubject can wait out a full reconcile.
+//
+// A refold that fails after the delete revokes coverage: the lake then holds
+// a subject the bucket has no key for, which is exactly the hole negative
+// serving must not answer from. The erasure's lake writes have already
+// committed, so there is no batch in flight for the reconcile to wait for;
+// settle at once, or that reconcile would wait for the next decoded batch. A
+// failed delete revokes nothing: the key is still there (EraseDue retries),
+// and the usual cause is waiting out a long reconcile, which a revoke would
+// only restart, holding the next attempt off again.
+func (p *latestKVPublisher) EraseSubject(parent context.Context, subject string) error {
+	if p.store == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, latestKVPublishTimeout)
+	defer cancel()
+	if err := p.store.DeleteSubject(ctx, subject); err != nil {
+		return err
+	}
+	if err := p.store.ReconcileSubjectFromRollup(ctx, p.db, subject, duck.HashBucket(subject)); err != nil {
+		if p.coverage != nil {
+			p.coverage.ObservePublish(err)
+			p.coverage.ObserveBatchSettled()
+		}
+		return err
+	}
+	return nil
 }
 
 // buildDuckLakeMaterializer constructs the materializer's DuckDB service, the
@@ -603,7 +641,7 @@ func RunBackfill(settings config.Settings, from, to time.Time, logger zerolog.Lo
 		// must be able to revoke it. Flushed after the run, when NATS has had a
 		// chance to come back.
 		coverage := latestkv.NewCoverageReporter(kvStore, nil, logger)
-		mat.WithLatestPublisher(NewLatestKVPublisher(kvStore, coverage, logger))
+		mat.WithLatestPublisher(NewLatestKVPublisher(kvStore, duckSvc.DB(), coverage, logger))
 		defer func() {
 			if coverage.FlushDegraded(context.Background()) {
 				logger.Warn().Msg("backfill had signals-latest publish failures: coverage marked degraded, the materializer will re-prove it by reconcile")

@@ -294,4 +294,24 @@ spec:
               FlushRollup errored repeatedly; the signals_latest rollup (and the
               latest/summary reads it serves) is going stale while decode keeps
               succeeding. Investigate the rollup write path.
+        # A hard-deleted car din has finished erasing from the raw layer still
+        # waits on dq's half (decoded rows, rollups, signals-latest KV entry).
+        # The erase step retries every minute or so (caught-up passes only), so
+        # an hour pending means it is failing every time, and din holds the file rewrite that
+        # physically removes the car's data until meta.dq_erasures.done_at is set.
+        - alert: DQErasureStalled
+          expr: max(dq_materializer_erase_pending) > 0
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: a hard-deleted car's decoded data is not being erased
+            description: >-
+              meta.din_erasures has rows with lake_done_at set that dq has not
+              recorded in meta.dq_erasures for an hour. Check
+              dq_materializer_erase_errors_total and the materializer log
+              ("erasure step failed"): a recount that keeps finding rows means
+              the DELETE keeps racing din's compaction. The step runs only when
+              decode is caught up, so a materializer that never catches up stalls
+              erasures too, without moving this gauge (see DQMaterializerDecodeLag).
 {{- end }}

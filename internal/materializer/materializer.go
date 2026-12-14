@@ -124,11 +124,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	defer ticker.Stop()
 	lastPrune := time.Now()
 	lastRollup := time.Now()
-	// Zero, not now: the first pass rebuilds raw_types_latest immediately. That
-	// is what backfills a freshly created table (the rebuild IS the backfill —
-	// one whole-table pass either way), and after a restart it caps staleness at
-	// one boot instead of boot + interval. One ~4.5 s scan per boot.
-	var lastRawTypes time.Time
+	var eraseRetryAt time.Time
 	failures := failureTracker{window: materializerMaxFailureWindow}
 	triedSessionRecycle := false
 	for {
@@ -192,7 +188,7 @@ func (r *Runner) Run(ctx context.Context) error {
 				// raw_types_latest reads raw_events, not the decoded tables, so it
 				// is independent of decode progress — keep its interval honored
 				// through a long drain like the prune (one bounded scan per interval).
-				r.maybeRefreshRawTypes(ctx, &lastRawTypes)
+				r.maybeRefreshRawTypes(ctx)
 				continue // drain the backlog without waiting
 			}
 			// Caught up: flush the decoupled rollup for every subject touched since
@@ -214,12 +210,18 @@ func (r *Runner) Run(ctx context.Context) error {
 			if err := r.lake.MaybeDailyRollupRefresh(ctx); err != nil && ctx.Err() == nil {
 				r.log.Error().Err(err).Msg("daily rollup refresh failed; will retry next caught-up pass")
 			}
+			// Erase the hard-deleted cars din has finished with (erase.go). On
+			// this goroutine because the step rewrites rows of the rollups the
+			// refresh and the flush above also write (one writer each); here,
+			// like the refresh, to keep it off the mid-drain path. Two meta
+			// reads when nothing is due.
+			r.maybeEraseDue(ctx, &eraseRetryAt)
 		}
 		// The decoded tables (lake.signals/events) are merged + expired by din's
 		// catalog-wide maintenance (one maintenance process per catalog), so dq
 		// runs none — it only enforces the optional decoded-row retention.
 		r.maybePrune(ctx, &lastPrune)
-		r.maybeRefreshRawTypes(ctx, &lastRawTypes)
+		r.maybeRefreshRawTypes(ctx)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -275,14 +277,32 @@ func (r *Runner) maybeFlushRollup(ctx context.Context, last *time.Time) {
 // stays durable, the read path falls back to the scan while the rollup is
 // missing/empty, and the rebuild self-heals at the next interval, so a
 // transient failure must not wedge the decode loop.
-func (r *Runner) maybeRefreshRawTypes(ctx context.Context, last *time.Time) {
-	if time.Since(*last) < r.cfg.RawTypesInterval {
-		return
-	}
-	*last = time.Now()
-	if err := r.lake.RecomputeRawTypesRollup(ctx); err != nil && ctx.Err() == nil {
+func (r *Runner) maybeRefreshRawTypes(ctx context.Context) {
+	if err := r.lake.maybeRefreshRawTypes(ctx, r.cfg.RawTypesInterval, false); err != nil && ctx.Err() == nil {
 		rawTypesRefreshErrorsTotal.Inc()
 		r.log.Error().Err(err).Msg("raw_types_latest rebuild failed; type summaries serve stale (or fall back to the scan) until the next interval")
+	}
+}
+
+// eraseRetryBackoff spaces erase passes after a failed one. Every step is
+// redone on retry, and a failure that persists (a NATS outage, a DELETE that
+// keeps racing compaction) would otherwise repeat the car's deletes, rollup
+// recomputes and the whole-table raw_types_latest rebuild, plus a KV timeout,
+// on every caught-up pass.
+const eraseRetryBackoff = time.Minute
+
+// maybeEraseDue applies the erasures din has finished with, logging (not
+// propagating) a failure: every step is idempotent and retried after
+// eraseRetryBackoff, and dq_materializer_erase_pending (DQErasureStalled)
+// surfaces one that keeps failing. EraseDue counts the failures itself.
+func (r *Runner) maybeEraseDue(ctx context.Context, retryAt *time.Time) {
+	if time.Now().Before(*retryAt) {
+		return
+	}
+	if n, err := r.lake.EraseDue(ctx); err != nil && ctx.Err() == nil {
+		*retryAt = time.Now().Add(eraseRetryBackoff)
+		r.log.Error().Err(err).Int("erased", n).Dur("retry_in", eraseRetryBackoff).
+			Msg("erasure step failed; will retry at a later caught-up pass")
 	}
 }
 

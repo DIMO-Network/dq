@@ -32,6 +32,21 @@ const defaultRawTypesInterval = 15 * time.Minute
 // a positional bind would silently corrupt on a reordered SELECT).
 const rawTypesLatestColumns = ` (subject, type, count, first_seen, last_seen) `
 
+// maybeRefreshRawTypes rebuilds lake.raw_types_latest when interval has passed
+// since the last rebuild attempt, or at once when force is set: EraseDue forces
+// it after din deleted an erased car's raw rows, so the car's types do not
+// outlive them by up to an interval. A forced rebuild restarts the interval,
+// so the periodic one does not repeat it straight after. The attempt is
+// stamped before it runs, so a failure retries at the next interval (or the
+// next forced call), not every pass. Single-writer: decode goroutine only.
+func (m *DuckLakeMaterializer) maybeRefreshRawTypes(ctx context.Context, interval time.Duration, force bool) error {
+	if !force && time.Since(m.lastRawTypes) < interval {
+		return nil
+	}
+	m.lastRawTypes = time.Now()
+	return m.RecomputeRawTypesRollup(ctx)
+}
+
 // RecomputeRawTypesRollup rebuilds lake.raw_types_latest in full from
 // lake.raw_events, DELETE + INSERT in one transaction so readers never observe
 // a partial table. The SELECT is duck.RawTypesRollupSelect — the read path's own
@@ -39,8 +54,9 @@ const rawTypesLatestColumns = ` (subject, type, count, first_seen, last_seen) `
 // scan it replaces. The first rebuild after the table is created doubles as the
 // backfill (the rebuild is the whole-table pass either way).
 //
-// Single-writer: called only on the decode-loop goroutine (Runner.Run) and
-// interval-gated there; a transient failure is retried at the next interval.
+// Single-writer: called only on the decode-loop goroutine, interval-gated (or
+// forced by an erasure) by maybeRefreshRawTypes; a transient failure is retried
+// at the next interval.
 func (m *DuckLakeMaterializer) RecomputeRawTypesRollup(ctx context.Context) error {
 	// dq can boot before din has created lake.raw_events against a fresh catalog
 	// (the RunOnce S8 guard). Nothing to roll up yet; try again next interval.

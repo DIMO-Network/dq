@@ -69,6 +69,13 @@ type DuckLakeMaterializer struct {
 	// a dq that booted before din doesn't log every poll (S8). Single-writer, so
 	// unsynchronized like the progress fields.
 	lastRawMissingLog time.Time
+	// lastRawTypes is when raw_types_latest was last rebuilt (maybeRefreshRawTypes).
+	// Zero, not boot time: the first pass rebuilds it immediately. That is what
+	// backfills a freshly created table (the rebuild IS the backfill, one
+	// whole-table pass either way), and after a restart it caps staleness at
+	// one boot instead of boot + interval. One ~4.5 s scan per boot.
+	// Single-writer, so unsynchronized like the progress fields.
+	lastRawTypes time.Time
 	// erasures is meta.din_erasures as of the current pass (loadErasures); rows
 	// of those subjects are not materialized. Single-writer, unsynchronized.
 	erasures erasureSet
@@ -136,6 +143,10 @@ type DuckLakeMaterializer struct {
 	// before the cursor advances, deterministically reproducing a crash
 	// mid-span. nil in production.
 	windowCommitHook func(windowIndex int) error
+	// eraseDeleteHook is a TEST-ONLY seam (WithEraseDeleteHook): EraseDue passes
+	// it each erase DELETE's table first, and true skips that DELETE, standing in
+	// for one that races din's compaction and removes nothing. nil in production.
+	eraseDeleteHook func(table string) (skip bool)
 	// latestPub, when set (WithLatestPublisher), receives every decoded signal
 	// batch before its catalog transaction — see publishLatest for the ordering
 	// rationale. Best-effort by contract; nil disables it.
@@ -704,6 +715,8 @@ func setupStatements(exists map[string]bool, sigTmp, evTmp string) []string {
 		// din owns this table (the snapshot-expiry floor); create it defensively
 		// so dq can report progress before din has booted against a fresh catalog.
 		`CREATE TABLE IF NOT EXISTS meta.din_consumer_progress (consumer VARCHAR, snapshot_id BIGINT, updated_at TIMESTAMP WITH TIME ZONE)`,
+		// dq's erasure progress, which din's eraser reads (erase.go).
+		dqErasuresDDL,
 	)
 	return stmts
 }

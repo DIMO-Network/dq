@@ -12,6 +12,7 @@ package tests
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"sync"
@@ -207,4 +208,57 @@ func TestDuckLakePostgres_ConcurrentPaginatedFatSnapshot(t *testing.T) {
 	recomputed := dumpRollupMap(t, ctx, db)
 	assert.EqualValues(t, events, recomputed[subject+"|speed"].count, "rollup recompute count is exact under concurrent paginated writers")
 	assert.True(t, recomputed[subject+"|speed"].timestamp.Equal(base.Add(time.Duration(events-1)*time.Second).UTC()), "recency is the newest seeded reading (PG)")
+}
+
+// TestDuckLakePostgres_Erase runs TestErase_DeletesFinalEraOnly on a Postgres
+// catalog, where meta is the Postgres database reached through DuckDB's
+// postgres extension (din_erasures read by name, dq_erasures written in its
+// own meta transaction, never in a lake one).
+func TestDuckLakePostgres_Erase(t *testing.T) {
+	dsn := pgCatalogDSN(t)
+	ctx := context.Background()
+	dataPath := os.Getenv("PG_DATA_PATH")
+	if dataPath == "" {
+		dataPath = t.TempDir()
+	}
+	svc := newPGLakeService(t, dsn, dataPath)
+	db := svc.DB()
+	for _, q := range []string{
+		"DROP TABLE IF EXISTS meta.din_erasures", "DROP TABLE IF EXISTS meta.dq_erasures",
+		"DROP TABLE IF EXISTS lake.signals", "DROP TABLE IF EXISTS lake.events",
+		"DROP TABLE IF EXISTS lake.signals_latest", "DROP TABLE IF EXISTS lake.events_latest",
+		"DROP TABLE IF EXISTS lake.raw_types_latest", "DROP TABLE IF EXISTS lake.rollup_late_subjects",
+		"DROP TABLE IF EXISTS lake.ingest_progress", "DROP TABLE IF EXISTS lake.raw_events",
+		`CREATE TABLE lake.raw_events (subject VARCHAR, "time" TIMESTAMP WITH TIME ZONE, type VARCHAR,
+			id VARCHAR, source VARCHAR, producer VARCHAR, data_content_type VARCHAR, data_version VARCHAR,
+			extras VARCHAR, data VARCHAR, data_base64 BLOB, data_index_key VARCHAR, voids_id VARCHAR)`,
+	} {
+		_, err := db.ExecContext(ctx, q)
+		require.NoError(t, err, q)
+	}
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS meta.din_erasures")
+		_, _ = db.ExecContext(ctx, "DROP TABLE IF EXISTS meta.dq_erasures")
+	})
+	pgCursorAtHead(t, db)
+	checkEraseDeletesFinalEraOnly(t, svc, "pgerase")
+}
+
+// pgCursorAtHead starts dq's snapshot cursor at the catalog's current head, so
+// a test on a reused Postgres catalog decodes only the rows it seeds: from
+// snapshot 0 the change feed still carries what earlier tests inserted into
+// their (since dropped) raw_events. Call after dropping lake.ingest_progress
+// and before building the materializer, whose seed keeps an existing row.
+func pgCursorAtHead(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx := context.Background()
+	for _, q := range []string{
+		"CREATE TABLE IF NOT EXISTS lake.ingest_progress (partition VARCHAR, cursor VARCHAR)",
+		"DELETE FROM lake.ingest_progress WHERE partition = 'lake.raw_events#snapshot'",
+		`INSERT INTO lake.ingest_progress (partition, cursor)
+			SELECT 'lake.raw_events#snapshot', CAST(max(snapshot_id) AS VARCHAR) FROM ducklake_snapshots('lake')`,
+	} {
+		_, err := db.ExecContext(ctx, q)
+		require.NoError(t, err, q)
+	}
 }

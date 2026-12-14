@@ -54,7 +54,7 @@ func TestLatestKVNegative_MissMatchesRollupAnswer(t *testing.T) {
 	seedRawStatus(t, db, "neg-1", subject, t1, speedAt(t1, 40))
 	mat, err := materializer.NewDuckLakeMaterializer(ctx, db, zerolog.Nop())
 	require.NoError(t, err)
-	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, nil, zerolog.Nop()))
+	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, db, nil, zerolog.Nop()))
 	runner := materializer.New(materializer.Config{ChainID: 137, VehicleNFTAddress: vehicleNFT}, zerolog.Nop()).
 		WithDuckLake(mat)
 	require.Equal(t, 1, drainRunner(t, ctx, runner))
@@ -115,7 +115,7 @@ func TestLatestKVNegative_HitsStillServeRealData(t *testing.T) {
 	seedRawStatus(t, db, "neg-h2", subject, t2, speedAt(t2, 65))
 	mat, err := materializer.NewDuckLakeMaterializer(ctx, db, zerolog.Nop())
 	require.NoError(t, err)
-	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, nil, zerolog.Nop()))
+	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, db, nil, zerolog.Nop()))
 	runner := materializer.New(materializer.Config{ChainID: 137, VehicleNFTAddress: vehicleNFT}, zerolog.Nop()).
 		WithDuckLake(mat)
 	require.Equal(t, 2, drainRunner(t, ctx, runner))
@@ -148,7 +148,7 @@ func TestLatestKVNegative_UntrustedCoverageFallsBack(t *testing.T) {
 	seedRawStatus(t, db, "neg-u1", subject, t1, speedAt(t1, 40))
 	mat, err := materializer.NewDuckLakeMaterializer(ctx, db, zerolog.Nop())
 	require.NoError(t, err)
-	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, nil, zerolog.Nop()))
+	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, db, nil, zerolog.Nop()))
 	runner := materializer.New(materializer.Config{ChainID: 137, VehicleNFTAddress: vehicleNFT}, zerolog.Nop()).
 		WithDuckLake(mat)
 	require.Equal(t, 1, drainRunner(t, ctx, runner))
@@ -191,7 +191,7 @@ func TestLatestKVNegative_ShadowServesRollupResult(t *testing.T) {
 	seedRawStatus(t, db, "neg-s1", subject, t1, speedAt(t1, 40))
 	mat, err := materializer.NewDuckLakeMaterializer(ctx, db, zerolog.Nop())
 	require.NoError(t, err)
-	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, nil, zerolog.Nop()))
+	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, db, nil, zerolog.Nop()))
 	runner := materializer.New(materializer.Config{ChainID: 137, VehicleNFTAddress: vehicleNFT}, zerolog.Nop()).
 		WithDuckLake(mat)
 	require.Equal(t, 1, drainRunner(t, ctx, runner))

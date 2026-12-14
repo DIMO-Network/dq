@@ -218,7 +218,7 @@ func TestDuckLake_ClampedKVPublishMatchesLake(t *testing.T) {
 
 	mat, err := materializer.NewDuckLakeMaterializer(ctx, db, zerolog.Nop())
 	require.NoError(t, err)
-	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, nil, zerolog.Nop()))
+	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, db, nil, zerolog.Nop()))
 	runner := materializer.New(materializer.Config{ChainID: 137, VehicleNFTAddress: vehicleNFT}, zerolog.Nop()).
 		WithDuckLake(mat)
 	require.Positive(t, drainRunner(t, ctx, runner))
@@ -254,7 +254,7 @@ func TestDuckLake_ClampedPreClampCopyIsNotPublishedToKV(t *testing.T) {
 	envelope := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
 	mat, err := materializer.NewDuckLakeMaterializer(ctx, db, zerolog.Nop())
 	require.NoError(t, err)
-	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, nil, zerolog.Nop()))
+	mat.WithLatestPublisher(app.NewLatestKVPublisher(store, db, nil, zerolog.Nop()))
 	_, err = db.ExecContext(ctx, `INSERT INTO lake.signals
 		(subject, subject_bucket, name, "timestamp", source, producer, cloud_event_id,
 		 value_number, value_string, loc_lat, loc_lon, loc_hdop, loc_heading)

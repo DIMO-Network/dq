@@ -72,6 +72,7 @@ func TestSetupStatements_LayoutOnlyOnFirstCreation(t *testing.T) {
 		"CREATE TABLE IF NOT EXISTS lake.ingest_progress",
 		"INSERT INTO lake.ingest_progress",
 		"CREATE TABLE IF NOT EXISTS meta.din_consumer_progress",
+		"CREATE TABLE IF NOT EXISTS meta.dq_erasures",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("re-boot setup missing idempotent statement %q\ngot:\n%s", want, joined)

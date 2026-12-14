@@ -216,6 +216,21 @@ var (
 		Name: "dq_materializer_progress_report_errors_total",
 		Help: "Failures writing the consumer-progress floor; din's snapshot expiry stops advancing for dq.",
 	})
+	// Erasure of hard-deleted cars (erase.go). pending is set by every erase
+	// step (caught-up passes only) and should drain within a pass or two of din
+	// stamping lake_done_at; DQErasureStalled fires when it does not.
+	erasuresTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "dq_materializer_erasures_total",
+		Help: "Hard-deleted cars whose decoded rows, rollups and latest-KV entry dq erased and recorded in meta.dq_erasures.",
+	})
+	eraseErrorsTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "dq_materializer_erase_errors_total",
+		Help: "Failed erasure attempts, retried after a minute (caught-up passes only): a DELETE, a recount that found rows a DELETE left behind, a rollup or KV rebuild, or the meta.dq_erasures write.",
+	})
+	erasePending = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "dq_materializer_erase_pending",
+		Help: "meta.din_erasures rows with lake_done_at set and no matching meta.dq_erasures row, as of the last erase step.",
+	})
 )
 
 // registerMetricsOnce guards registerMetrics: New and NewDuckLakeMaterializer
@@ -238,6 +253,7 @@ func registerMetrics() {
 			phaseSeconds, progressReportErrorsTotal, rollupRebuildRunning,
 			dailyRollupRefreshSeconds, dailyRollupRefreshTotal, dailyRollupWatermark,
 			dailyRollupLateSubjects, dailyRollupSideRows,
+			erasuresTotal, eraseErrorsTotal, erasePending,
 		)
 	})
 }

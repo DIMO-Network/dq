@@ -88,6 +88,15 @@ The service reads from a DuckLake catalog: decoded signals/events in `lake.signa
 
 Configure the catalog with `DUCKLAKE_CATALOG_DSN` (a Postgres DSN in prod for concurrent writers, or a local catalog-file path for single-node/tests) and `DUCKLAKE_DATA_PATH` (where parquet data files live — an `s3://` prefix in prod, a local directory in tests). `BLOB_BUCKET` is the bucket the fetch path presigns/downloads externalized cloudevent payloads from.
 
+### Erasure of hard-deleted cars
+
+din records each car the DIMO directory hard-deletes in `meta.din_erasures` and deletes its raw rows. The materializer follows that table when it exists; a missing table means nothing to erase. A car's final era is its rows with payload `timestamp >= hard_deleted_from`, or its whole history when `hard_deleted_from` is NULL.
+
+- From the moment a car is listed, the materializer stops decoding its final-era rows.
+- Once din sets `lake_done_at`, the materializer's next caught-up pass deletes the car's final-era rows from `lake.signals` and `lake.events` and recounts them, because a DELETE racing din's compaction can remove nothing. It then recomputes the car's `signals_latest` rows (bounded at the daily watermark) and `events_latest` rows, rebuilds `raw_types_latest`, and deletes and refolds the car's signals-latest KV key from the recomputed rollup, so negative serving still answers the car's earlier era. Last, it writes `meta.dq_erasures (subject, hard_deleted_from, done_at)`. din rewrites the data files once `done_at` is set. A failed attempt is redone from the start about a minute later.
+
+`dq_materializer_erase_pending` counts the cars din has finished with that dq has not. `DQErasureStalled` fires when it stays above zero for an hour.
+
 ### Seeding a local catalog
 
 `cmd/dq-seed` plays din for a local run: it writes `dimo.status` events carrying a speed signal into `lake.raw_events` in din's shape and decodes them once, so dq boots over a catalog that already has signals. The catalog file has one writer, so run it before starting dq. did-directory's `scripts/demo.sh` uses it.

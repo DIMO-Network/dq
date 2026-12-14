@@ -118,3 +118,31 @@ func TestStore_ReopenExistingBucket(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 40.0, entry.Signals["speed"].Num, "second open sees the first open's data")
 }
+
+// An erasure deletes a car's key after deleting its lake rows. A merge pass
+// already in flight may have read the lake before that, so DeleteSubject must
+// wait for it to finish (or the pass would fold the erased values back in
+// after the delete, where no later merge removes them). ctx bounds the wait.
+func TestStore_DeleteSubjectWaitsForMergePass(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t, startNATS(t), "t-delete-wait")
+	subject := "did:erc721:137:0xAB:7"
+	require.NoError(t, s.PublishSignals(ctx, []Row{
+		{Subject: subject, Name: "speed", Timestamp: t0, CloudEventID: "a", ValueNumber: 40},
+	}))
+
+	release, err := s.acquireRefold(ctx) // a merge pass is running
+	require.NoError(t, err)
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, s.DeleteSubject(short, subject), context.DeadlineExceeded, "the delete waits for the pass")
+	entry, err := s.GetEntry(ctx, subject)
+	require.NoError(t, err)
+	require.NotNil(t, entry, "nothing deleted while the pass holds the lock")
+
+	release()
+	require.NoError(t, s.DeleteSubject(ctx, subject))
+	entry, err = s.GetEntry(ctx, subject)
+	require.NoError(t, err)
+	assert.Nil(t, entry)
+}

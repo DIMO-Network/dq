@@ -24,6 +24,15 @@ type LatestPublisher interface {
 	// transaction finished. Like PublishLatest it must return promptly and never
 	// fail decode.
 	BatchSettled()
+	// EraseSubject rebuilds subject's cache entry after EraseDue erased its
+	// final era. It runs after the lake rows are deleted and the rollups
+	// recomputed, so the entry is re-derived from the lake rather than just
+	// deleted: under authoritative-miss serving (LATEST_KV_NEGATIVE=serve) a
+	// missing key reads as "no data" and would hide the car's earlier era.
+	// Unlike PublishLatest it returns its error, because EraseDue records an
+	// erasure done only once the cache has dropped the erased values; it runs
+	// on the decode goroutine, so it must still bound its own duration.
+	EraseSubject(ctx context.Context, subject string) error
 }
 
 // WithLatestPublisher wires p to receive every decoded signal batch. nil (the

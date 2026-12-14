@@ -41,6 +41,16 @@ type Store struct {
 	// means entries expire, which invalidates the coverage contract's premise
 	// that a missing key proves the subject never had data (see coverage.go).
 	bucketTTL time.Duration
+	// refold is a one-slot semaphore (a mutex a waiter can give up on) held by
+	// every pass that folds lake state into the bucket (mergeFromRollup:
+	// bootstrap, the coverage reconcile, an erasure's per-subject refold) and
+	// by DeleteSubject. An erasure deletes a car's lake rows first and its key
+	// after; a full reconcile whose lake read predates the lake delete could
+	// otherwise fold the erased values back in after the key was deleted, and
+	// no later merge removes them (the fold only moves forward). Holding it
+	// across DeleteSubject makes such a reconcile finish before the key goes,
+	// and any reconcile that starts afterwards reads the lake without them.
+	refold chan struct{}
 }
 
 // Open connects to NATS and ensures the bucket exists. The connection retries
@@ -85,7 +95,7 @@ func NewWithConn(ctx context.Context, conn *nats.Conn, bucket string, log zerolo
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{conn: conn, kv: kv, log: log.With().Str("component", "latestkv").Logger()}
+	s := &Store{conn: conn, kv: kv, log: log.With().Str("component", "latestkv").Logger(), refold: make(chan struct{}, 1)}
 	// Read the TTL once here rather than per read: it is bucket config, it
 	// changes only by operator action, and the coverage watcher needs it to
 	// decide whether negative serving is admissible at all. A status read that
@@ -273,18 +283,37 @@ func (s *Store) GetEntry(ctx context.Context, subject string) (*Entry, error) {
 }
 
 // DeleteSubject removes a subject's entry. Nothing on the serving or publish
-// path calls it — it exists so a coverage gap can be reproduced deliberately
-// (a lost publish leaves the lake holding a subject the bucket does not), which
-// is the only way to test the false-negative detection that gates
-// LATEST_KV_NEGATIVE=serve. Deleting a live subject's entry costs a rollup
-// fallback until its next reading, and revokes nothing on its own: coverage
-// stays asserted, so do not use this against a bucket in negative-serve mode
-// without forcing a reconcile after.
+// path calls it. An erasure does (the materializer's EraseSubject), always
+// followed by ReconcileSubjectFromRollup; tests use it to reproduce a coverage
+// gap deliberately (a lost publish leaves the lake holding a subject the
+// bucket does not), which is the only way to test the false-negative detection
+// that gates LATEST_KV_NEGATIVE=serve. Deleting a live subject's entry costs a
+// rollup fallback until its next reading, and revokes nothing on its own:
+// coverage stays asserted, so in negative-serve mode a delete must be followed
+// by a refold (an erasure's) or a forced reconcile.
+//
+// It waits for any merge pass in flight (see Store.refold), so it can block for
+// as long as a full reconcile takes; ctx bounds the wait.
 func (s *Store) DeleteSubject(ctx context.Context, subject string) error {
+	release, err := s.acquireRefold(ctx)
+	if err != nil {
+		return fmt.Errorf("kv delete %s: %w", subject, err)
+	}
+	defer release()
 	if err := s.kv.Delete(ctx, KeyForSubject(subject)); err != nil {
 		return fmt.Errorf("kv delete %s: %w", subject, err)
 	}
 	return nil
+}
+
+// acquireRefold takes the refold semaphore, or gives up when ctx ends.
+func (s *Store) acquireRefold(ctx context.Context) (release func(), err error) {
+	select {
+	case s.refold <- struct{}{}:
+		return func() { <-s.refold }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // getEntry loads and decodes the subject entry along with the revision to
@@ -354,7 +383,7 @@ func (s *Store) BootstrapFromRollup(ctx context.Context, db *sql.DB, force bool)
 			return fmt.Errorf("checking bootstrap marker: %w", err)
 		}
 	}
-	subjects, err := s.mergeFromRollup(ctx, db)
+	subjects, err := s.mergeFromRollup(ctx, db, rollupScope{})
 	if err != nil {
 		return err
 	}
@@ -380,12 +409,45 @@ func (s *Store) BootstrapFromRollup(ctx context.Context, db *sql.DB, force bool)
 // for free; this runs only at boot after an unclean exit, or to recover from a
 // publish failure.
 func (s *Store) ReconcileFromRollup(ctx context.Context, db *sql.DB) error {
-	subjects, err := s.mergeFromRollup(ctx, db)
+	subjects, err := s.mergeFromRollup(ctx, db, rollupScope{})
 	if err != nil {
 		return err
 	}
 	s.log.Debug().Int("subjects", subjects).Msg("latest-kv reconcile from lake.signals_latest complete")
 	return nil
+}
+
+// ReconcileSubjectFromRollup refolds one subject's entry from
+// lake.signals_latest plus the base-table tail since the daily watermark: the
+// ReconcileFromRollup pass restricted to that subject. bucket is the subject's
+// subject_bucket (duck.HashBucket; this package cannot import duck), which
+// prunes both scans to the subject's partition; a wrong bucket finds nothing.
+// Merge-only like the full pass, so on its own it can only advance the entry.
+// An erasure deletes the key first (DeleteSubject), so the refold starts from
+// nothing and the entry ends up holding exactly what the lake still has.
+func (s *Store) ReconcileSubjectFromRollup(ctx context.Context, db *sql.DB, subject string, bucket int) error {
+	if subject == "" {
+		return errors.New("reconcile subject: empty subject")
+	}
+	_, err := s.mergeFromRollup(ctx, db, rollupScope{subject: subject, bucket: bucket})
+	return err
+}
+
+// rollupScope restricts a merge pass to one subject; the zero value is every
+// subject.
+type rollupScope struct {
+	subject string
+	bucket  int
+}
+
+// predicate returns the scope's extra SQL predicate and its args, or "" for
+// every subject. The bucket is inlined (a small int, like the read path's
+// subjectBucketPredicate) so DuckLake prunes on it; the subject is bound.
+func (sc rollupScope) predicate() (string, []any) {
+	if sc.subject == "" {
+		return "", nil
+	}
+	return fmt.Sprintf("subject_bucket = %d AND subject = ?", sc.bucket), []any{sc.subject}
 }
 
 // rollupWatermarkPartition is the lake.ingest_progress key holding the daily
@@ -436,8 +498,20 @@ func rollupWatermark(ctx context.Context, db *sql.DB) (time.Time, error) {
 // constant-literal bound (1–2 settled day partitions, minutes not history).
 // While the per-pass fold is still on (pre-flip), the tail is redundant by
 // construction and folds to no-ops — correct in both worlds, no flag needed.
-func (s *Store) mergeFromRollup(ctx context.Context, db *sql.DB) (int, error) {
+//
+// scope restricts the pass to one subject (ReconcileSubjectFromRollup). Every
+// pass holds Store.refold for its whole duration.
+func (s *Store) mergeFromRollup(ctx context.Context, db *sql.DB, scope rollupScope) (int, error) {
+	release, err := s.acquireRefold(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	start := time.Now()
+	where, args := scope.predicate()
+	if where != "" {
+		where = "WHERE " + where
+	}
 	// The rollup is one row per (subject, name) — already the fold's output
 	// shape. ORDER BY subject lets one pass group rows into per-subject
 	// entries without holding the whole table. loc_ts is the (0,0)-filtered
@@ -446,7 +520,7 @@ func (s *Store) mergeFromRollup(ctx context.Context, db *sql.DB) (int, error) {
 	rows, err := db.QueryContext(ctx, `
 		SELECT subject, name, "timestamp", value_number, value_string,
 		       loc_lat, loc_lon, loc_hdop, loc_heading, coalesce(loc_ts, make_timestamp(0)) AS loc_ts
-		FROM lake.signals_latest ORDER BY subject`)
+		FROM lake.signals_latest `+where+` ORDER BY subject`, args...)
 	if err != nil {
 		return 0, fmt.Errorf("scanning lake.signals_latest: %w", err)
 	}
@@ -501,7 +575,7 @@ func (s *Store) mergeFromRollup(ctx context.Context, db *sql.DB) (int, error) {
 	if err := flush(); err != nil {
 		return 0, fmt.Errorf("merging subject %s: %w", curSubject, err)
 	}
-	tailSubjects, err := s.mergeTailSinceWatermark(ctx, db)
+	tailSubjects, err := s.mergeTailSinceWatermark(ctx, db, scope)
 	if err != nil {
 		return 0, err
 	}
@@ -515,13 +589,17 @@ func (s *Store) mergeFromRollup(ctx context.Context, db *sql.DB) (int, error) {
 // bucket (see mergeFromRollup for why). A zero watermark (no daily refresh has
 // ever run) means the rollup is per-pass fresh and there is no tail. Returns
 // the number of subjects the tail visited.
-func (s *Store) mergeTailSinceWatermark(ctx context.Context, db *sql.DB) (int, error) {
+func (s *Store) mergeTailSinceWatermark(ctx context.Context, db *sql.DB, scope rollupScope) (int, error) {
 	w, err := rollupWatermark(ctx, db)
 	if err != nil {
 		return 0, err
 	}
 	if w.IsZero() {
 		return 0, nil
+	}
+	only, args := scope.predicate()
+	if only != "" {
+		only = " AND " + only
 	}
 	// Recency semantics pinned to the rollup fold's recency/locrec CTEs and to
 	// Entry.newerThan: the value part wins by (timestamp DESC, cloud_event_id
@@ -532,7 +610,7 @@ func (s *Store) mergeTailSinceWatermark(ctx context.Context, db *sql.DB) (int, e
 		WITH tail AS (
 			SELECT subject, name, "timestamp" AS ts, cloud_event_id, value_number, value_string,
 			       loc_lat, loc_lon, loc_hdop, loc_heading
-			FROM lake.signals WHERE "timestamp" >= make_timestamp(%d)
+			FROM lake.signals WHERE "timestamp" >= make_timestamp(%d)%s
 		),
 		val AS (
 			SELECT subject, name, ts, cloud_event_id, value_number, value_string FROM tail
@@ -548,8 +626,8 @@ func (s *Store) mergeTailSinceWatermark(ctx context.Context, db *sql.DB) (int, e
 		       coalesce(l.loc_hdop, 0), coalesce(l.loc_heading, 0)
 		FROM val v
 		LEFT JOIN loc l ON l.subject = v.subject AND l.name = v.name
-		ORDER BY v.subject`, w.UnixMicro())
-	rows, err := db.QueryContext(ctx, stmt)
+		ORDER BY v.subject`, w.UnixMicro(), only)
+	rows, err := db.QueryContext(ctx, stmt, args...)
 	if err != nil {
 		return 0, fmt.Errorf("scanning signals tail since watermark: %w", err)
 	}

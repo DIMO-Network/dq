@@ -60,23 +60,27 @@ func (m *DuckLakeMaterializer) loadErasures(ctx context.Context) (erasureSet, er
 		if err := rows.Scan(&subject, &from); err != nil {
 			return nil, fmt.Errorf("scanning meta.din_erasures: %w", err)
 		}
-		if !from.Valid {
-			set[subject] = nil
-			continue
-		}
-		t := from.Time.UTC()
-		// Several rows for one subject (should not happen): keep the earliest
-		// bound, nil (everything) winning.
-		if prev, ok := set[subject]; ok && (prev == nil || prev.Before(t)) {
-			continue
-		}
-		set[subject] = &t
+		set.add(subject, from)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	m.erasures = set
 	return set, nil
+}
+
+// add records subject's era bound. Several rows for one subject (should not
+// happen) keep the earliest bound, nil (everything) winning.
+func (s erasureSet) add(subject string, from sql.NullTime) {
+	if !from.Valid {
+		s[subject] = nil
+		return
+	}
+	t := from.Time.UTC()
+	if prev, ok := s[subject]; ok && (prev == nil || prev.Before(t)) {
+		return
+	}
+	s[subject] = &t
 }
 
 // isMissingErasureTable matches DuckDB's Catalog Error for the absent table.
