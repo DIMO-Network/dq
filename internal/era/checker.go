@@ -298,11 +298,13 @@ func refuseHardDeletedEra(subject string, st *control.State, grantEra uint64) er
 	return nil
 }
 
-// eraHardDeleted mirrors control.State.EraHardDeleted (did-directory #52);
-// replace with the library call once dq depends on a release that has it. It
-// reports whether the hard delete refuses era n: the car was hard-deleted and
-// either HardDeletedFrom is nil (the whole history) or era n has a start that
-// is not before HardDeletedFrom.
+// eraHardDeleted mirrors control.State.EraHardDeleted (did-directory #52)
+// branch for branch; replace with the library call once dq depends on a
+// release that has it. It reports whether the hard delete refuses era n: the
+// car was hard-deleted and either HardDeletedFrom is nil (the whole history)
+// or era n has a start that is not before HardDeletedFrom. An era the state
+// does not hold is refused on a hard-deleted car, whatever HardDeletedFrom
+// says: nothing shows it lies before the deleted history, so it fails safe.
 func eraHardDeleted(st *control.State, n uint64) bool {
 	if st == nil || !st.HardDeleted {
 		return false
@@ -315,7 +317,7 @@ func eraHardDeleted(st *control.State, n uint64) bool {
 			return e.Start != nil && !e.Start.Before(*st.HardDeletedFrom)
 		}
 	}
-	return false
+	return true
 }
 
 // verifyEraless decides grants that carry no era: rules 1, 3 and 4 on the

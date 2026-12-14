@@ -880,10 +880,12 @@ func TestEraHardDeleted(t *testing.T) {
 	assert.False(t, eraHardDeleted(st, 0), "genesis era is open at the front")
 	assert.True(t, eraHardDeleted(st, 1))
 	assert.True(t, eraHardDeleted(st, 2))
-	assert.False(t, eraHardDeleted(st, 9), "unknown era")
+	assert.True(t, eraHardDeleted(st, 9), "an era the state does not hold fails safe: refused")
 	st.HardDeletedFrom = nil
 	assert.True(t, eraHardDeleted(st, 0))
+	assert.True(t, eraHardDeleted(st, 9), "unknown era, whole history")
 	st.HardDeleted = false
 	assert.False(t, eraHardDeleted(st, 0))
+	assert.False(t, eraHardDeleted(st, 9), "not hard-deleted: nothing is refused")
 	assert.False(t, eraHardDeleted(nil, 0))
 }
