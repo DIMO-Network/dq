@@ -225,7 +225,7 @@ var (
 	})
 	eraseErrorsTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "dq_materializer_erase_errors_total",
-		Help: "Failed erasure attempts, retried after a minute (caught-up passes only): a DELETE, a recount that found rows a DELETE left behind, a rollup or KV rebuild, or the meta.dq_erasures write.",
+		Help: "Failed erasure attempts, retried after a minute (caught-up passes only): a DELETE, a recount that found rows a DELETE left behind, a rollup recompute or a rollup check that found erased-era/duplicate rows, the KV rebuild, or the meta.dq_erasures write.",
 	})
 	erasePending = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "dq_materializer_erase_pending",

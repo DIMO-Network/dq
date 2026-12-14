@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -29,6 +30,18 @@ const dqErasuresDDL = `CREATE TABLE IF NOT EXISTS meta.dq_erasures (subject VARC
 // eraseTables are the decoded base tables an erasure deletes from. Both live
 // in the lake database, so one transaction may write both.
 var eraseTables = []string{"lake.signals", "lake.events"}
+
+// defaultMaxErasuresPerPass caps how many cars one erase pass takes on. Each
+// car costs several serial lake commits on the decode goroutine, so a bulk
+// hard-delete is worked off a few cars per caught-up pass instead of stalling
+// decode for all of them at once.
+const defaultMaxErasuresPerPass = 8
+
+// eraseKVTimeout bounds the whole KV phase of a pass (every car's
+// EraseSubject together, not each). A KV outage, or DeleteSubject waiting out
+// a full reconcile, then stalls decode once per pass, and the first failure
+// ends the phase.
+const eraseKVTimeout = 30 * time.Second
 
 // dueErasure is a car din has finished erasing from the raw layer and dq has
 // not yet recorded done. from is the start of the final era; nil means the
@@ -62,14 +75,23 @@ func (e dueErasure) fromArg() any {
 //  4. recompute its events_latest rows;
 //  5. rebuild raw_types_latest (forced, once per pass for all cars), now that
 //     din has deleted the raw rows it summarizes;
-//  6. rebuild its signals-latest KV entry (LatestPublisher.EraseSubject);
-//  7. record it in meta.dq_erasures, in a meta transaction of its own: a
+//  6. verify the rollups: the recompute DELETEs can lose the same race as
+//     step 1's, leaving an erased-era rollup row beside the recomputed one, so
+//     the car fails unless its signals_latest/events_latest rows all end
+//     before the era (it has none, for a genesis erasure), hold one row per
+//     name, and its raw_types_latest rows do the same. This runs before the
+//     KV refold, which would otherwise copy a stale row into the cache;
+//  7. rebuild its signals-latest KV entry (LatestPublisher.EraseSubject);
+//  8. record it in meta.dq_erasures, in a meta transaction of its own: a
 //     DuckDB transaction writes to one attached database only.
 //
 // Every step is idempotent, so a failure anywhere leaves the car pending and
 // the next attempt (Runner.maybeEraseDue, after eraseRetryBackoff) redoes it
-// from step 1. One car's failure does not hold up the
-// others; the returned error joins every failure.
+// from step 1. A pass takes at most maxErasuresPerPass cars, cars that failed
+// recently last, so a car that keeps failing cannot hold the others off. A
+// failing car does not stop the lake steps of the others, but the first KV
+// failure ends the pass (the KV phase shares one eraseKVTimeout deadline). The
+// returned error joins every failure.
 //
 // Single-writer: called only on the decode-loop goroutine (Runner.Run's
 // caught-up branch), like every other rollup writer.
@@ -83,18 +105,21 @@ func (m *DuckLakeMaterializer) EraseDue(ctx context.Context) (int, error) {
 	}
 	erasePending.Set(float64(len(due)))
 	if len(due) == 0 {
+		m.eraseFailedAt = nil
 		return 0, nil
 	}
+	batch := m.nextErasureBatch(due)
 	var errs []error
 	fail := func(e dueErasure, stage string, err error) {
 		if ctx.Err() == nil {
 			eraseErrorsTotal.Inc()
 		}
+		m.eraseFailedAt[e.subject] = time.Now()
 		errs = append(errs, fmt.Errorf("erasing %s: %s: %w", e.subject, stage, err))
 	}
 
-	ready := make([]dueErasure, 0, len(due))
-	for _, e := range due {
+	ready := make([]dueErasure, 0, len(batch))
+	for _, e := range batch {
 		if err := ctx.Err(); err != nil {
 			return 0, errors.Join(append(errs, err)...)
 		}
@@ -112,24 +137,31 @@ func (m *DuckLakeMaterializer) EraseDue(ctx context.Context) (int, error) {
 		return 0, errors.Join(errs...)
 	}
 	if err := m.maybeRefreshRawTypes(ctx, 0, true); err != nil {
-		if ctx.Err() == nil {
-			eraseErrorsTotal.Inc()
+		for _, e := range ready {
+			fail(e, "raw_types_latest rebuild", err)
 		}
-		return 0, errors.Join(append(errs, fmt.Errorf("erasure raw_types_latest rebuild (%d cars): %w", len(ready), err))...)
+		return 0, errors.Join(errs...)
 	}
 
+	kvCtx, cancel := context.WithTimeout(ctx, eraseKVTimeout)
+	defer cancel()
 	done := 0
 	for _, e := range ready {
+		if err := m.verifyErasedRollups(ctx, e); err != nil {
+			fail(e, "rollup check", err)
+			continue
+		}
 		if m.latestPub != nil {
-			if err := m.latestPub.EraseSubject(ctx, e.subject); err != nil {
+			if err := m.latestPub.EraseSubject(kvCtx, e.subject); err != nil {
 				fail(e, "latest KV", err)
-				continue
+				break // the rest stay pending: one KV stall per pass, not one per car
 			}
 		}
 		if err := m.recordErased(ctx, e); err != nil {
 			fail(e, "meta.dq_erasures", err)
 			continue
 		}
+		delete(m.eraseFailedAt, e.subject)
 		done++
 		erasuresTotal.Inc()
 		evt := m.log.Info().Str("subject", e.subject)
@@ -172,6 +204,32 @@ func (m *DuckLakeMaterializer) dueErasures(ctx context.Context) ([]dueErasure, e
 	}
 	sort.Slice(due, func(i, j int) bool { return due[i].subject < due[j].subject })
 	return due, nil
+}
+
+// nextErasureBatch picks the cars this pass takes on: at most
+// maxErasuresPerPass of due, those that never failed first (by subject), then
+// the ones that failed longest ago. It also forgets failures of cars no longer
+// due.
+func (m *DuckLakeMaterializer) nextErasureBatch(due []dueErasure) []dueErasure {
+	failed := make(map[string]time.Time, len(m.eraseFailedAt))
+	for _, e := range due {
+		if t, ok := m.eraseFailedAt[e.subject]; ok {
+			failed[e.subject] = t
+		}
+	}
+	m.eraseFailedAt = failed
+	batch := slices.Clone(due)
+	sort.SliceStable(batch, func(i, j int) bool {
+		return failed[batch[i].subject].Before(failed[batch[j].subject])
+	})
+	limit := m.maxErasuresPerPass
+	if limit <= 0 {
+		limit = defaultMaxErasuresPerPass
+	}
+	if len(batch) > limit {
+		batch = batch[:limit]
+	}
+	return batch
 }
 
 // readErasureBounds reads (subject, hard_deleted_from) rows into an erasureSet.
@@ -221,7 +279,7 @@ func (m *DuckLakeMaterializer) eraseDecoded(ctx context.Context, e dueErasure) e
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, table := range eraseTables {
-		if m.eraseDeleteHook != nil && m.eraseDeleteHook(table) {
+		if m.skipDeleteForTest(table) {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" "+where, args...); err != nil {
@@ -283,6 +341,40 @@ func (m *DuckLakeMaterializer) recomputeErasedSignalsLatest(ctx context.Context,
 	return nil
 }
 
+// rollupTables are the rollups an erasure recomputes, each with the column
+// that names its rows within a subject (one row per subject and key).
+var rollupTables = []struct{ table, key string }{
+	{"lake.signals_latest", "name"},
+	{"lake.events_latest", "name"},
+	{"lake.raw_types_latest", "type"},
+}
+
+// verifyErasedRollups fails unless every rollup row of the car ends before
+// the erased era (the car has no rows at all when the era is genesis) and the
+// car holds one row per key. A recompute whose DELETE raced din's compaction
+// and removed nothing leaves the old row beside the new one: its last_seen is
+// in the erased era, or, for a key the era never touched, it is a duplicate.
+// raw_types_latest is unpartitioned, so it is read without the bucket.
+func (m *DuckLakeMaterializer) verifyErasedRollups(ctx context.Context, e dueErasure) error {
+	bucket := duck.HashBucket(e.subject)
+	for _, r := range rollupTables {
+		where := fmt.Sprintf("WHERE subject_bucket = %d AND subject = ?", bucket)
+		if r.table == "lake.raw_types_latest" {
+			where = "WHERE subject = ?"
+		}
+		var erased, dups int64
+		if err := m.db.QueryRowContext(ctx, fmt.Sprintf(
+			`SELECT count(*) FILTER (WHERE ? IS NULL OR last_seen >= ?), count(*) - count(DISTINCT %s) FROM %s %s`,
+			r.key, r.table, where), e.fromArg(), e.fromArg(), e.subject).Scan(&erased, &dups); err != nil {
+			return fmt.Errorf("checking %s: %w", r.table, err)
+		}
+		if erased > 0 || dups > 0 {
+			return fmt.Errorf("%s holds %d erased-era and %d duplicate rows for the car after the recompute (its DELETE raced din's compaction?); will retry", r.table, erased, dups)
+		}
+	}
+	return nil
+}
+
 // recordErased upserts the car's meta.dq_erasures row: delete-then-insert in
 // one meta transaction (never one that also writes lake).
 func (m *DuckLakeMaterializer) recordErased(ctx context.Context, e dueErasure) error {
@@ -305,9 +397,22 @@ func (m *DuckLakeMaterializer) recordErased(ctx context.Context, e dueErasure) e
 	return nil
 }
 
-// WithEraseDeleteHook installs the TEST-ONLY seam over EraseDue's DELETEs (see
-// the eraseDeleteHook field). Returns m.
+// WithEraseDeleteHook installs the TEST-ONLY seam over the DELETEs an erasure
+// relies on (see the eraseDeleteHook field). Returns m.
 func (m *DuckLakeMaterializer) WithEraseDeleteHook(fn func(table string) (skip bool)) *DuckLakeMaterializer {
 	m.eraseDeleteHook = fn
+	return m
+}
+
+// skipDeleteForTest reports whether the TEST-ONLY eraseDeleteHook asks for the
+// DELETE on table to be skipped. Always false in production.
+func (m *DuckLakeMaterializer) skipDeleteForTest(table string) bool {
+	return m.eraseDeleteHook != nil && m.eraseDeleteHook(table)
+}
+
+// WithMaxErasuresPerPass overrides how many cars one erase pass takes on
+// (defaultMaxErasuresPerPass). A non-positive n restores the default. Returns m.
+func (m *DuckLakeMaterializer) WithMaxErasuresPerPass(n int) *DuckLakeMaterializer {
+	m.maxErasuresPerPass = n
 	return m
 }

@@ -603,9 +603,11 @@ func (m *DuckLakeMaterializer) recomputeDailyChunk(ctx context.Context, bucket i
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx,
-		fmt.Sprintf("DELETE FROM lake.signals_latest WHERE subject_bucket = %d AND subject IN (%s)", bucket, in), args...); err != nil {
-		return fmt.Errorf("delete: %w", err)
+	if !m.skipDeleteForTest("lake.signals_latest") {
+		if _, err := tx.ExecContext(ctx,
+			fmt.Sprintf("DELETE FROM lake.signals_latest WHERE subject_bucket = %d AND subject IN (%s)", bucket, in), args...); err != nil {
+			return fmt.Errorf("delete: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO lake.signals_latest"+signalsLatestColumns+rollupSelectSQL(where), args...); err != nil {
 		return fmt.Errorf("insert: %w", err)

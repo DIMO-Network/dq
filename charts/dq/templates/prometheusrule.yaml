@@ -310,8 +310,8 @@ spec:
               meta.din_erasures has rows with lake_done_at set that dq has not
               recorded in meta.dq_erasures for an hour. Check
               dq_materializer_erase_errors_total and the materializer log
-              ("erasure step failed"): a recount that keeps finding rows means
-              the DELETE keeps racing din's compaction. The step runs only when
+              ("erasure step failed"): a recount or rollup check that keeps
+              finding rows means a DELETE keeps racing din's compaction. The step runs only when
               decode is caught up, so a materializer that never catches up stalls
               erasures too, without moving this gauge (see DQMaterializerDecodeLag).
 {{- end }}

@@ -143,10 +143,18 @@ type DuckLakeMaterializer struct {
 	// before the cursor advances, deterministically reproducing a crash
 	// mid-span. nil in production.
 	windowCommitHook func(windowIndex int) error
-	// eraseDeleteHook is a TEST-ONLY seam (WithEraseDeleteHook): EraseDue passes
-	// it each erase DELETE's table first, and true skips that DELETE, standing in
-	// for one that races din's compaction and removes nothing. nil in production.
+	// eraseDeleteHook is a TEST-ONLY seam (WithEraseDeleteHook) over the DELETEs
+	// an erasure relies on: the base-table DELETEs in eraseDecoded and the
+	// rollup DELETEs of the recomputes it runs (signals_latest, events_latest,
+	// raw_types_latest; shared with the flush/refresh paths). Each is passed its
+	// table first, and true skips it, standing in for a DELETE that races din's
+	// compaction and removes nothing. nil in production.
 	eraseDeleteHook func(table string) (skip bool)
+	// maxErasuresPerPass caps the cars one EraseDue pass takes on
+	// (defaultMaxErasuresPerPass when <= 0); eraseFailedAt records when each
+	// still-due car last failed, so failing cars go last. Single-writer.
+	maxErasuresPerPass int
+	eraseFailedAt      map[string]time.Time
 	// latestPub, when set (WithLatestPublisher), receives every decoded signal
 	// batch before its catalog transaction — see publishLatest for the ordering
 	// rationale. Best-effort by contract; nil disables it.
@@ -2450,8 +2458,10 @@ func (m *DuckLakeMaterializer) recomputeSubjects(ctx context.Context, bucket int
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM lake.signals_latest "+where, args...); err != nil {
-		return fmt.Errorf("delete: %w", err)
+	if !m.skipDeleteForTest("lake.signals_latest") {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM lake.signals_latest "+where, args...); err != nil {
+			return fmt.Errorf("delete: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO lake.signals_latest"+signalsLatestColumns+rollupSelectSQL(where), args...); err != nil {
 		return fmt.Errorf("insert: %w", err)
@@ -2620,8 +2630,10 @@ func (m *DuckLakeMaterializer) recomputeEventSubjects(ctx context.Context, bucke
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM lake.events_latest "+where, args...); err != nil {
-		return fmt.Errorf("delete: %w", err)
+	if !m.skipDeleteForTest("lake.events_latest") {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM lake.events_latest "+where, args...); err != nil {
+			return fmt.Errorf("delete: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO lake.events_latest"+eventsLatestColumns+eventRollupSelectSQL(where), args...); err != nil {
 		return fmt.Errorf("insert: %w", err)

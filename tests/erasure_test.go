@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -586,4 +587,171 @@ func TestErase_RunLoopApplies(t *testing.T) {
 	sig, ev := decodedCounts(t, db, f.s, f.T)
 	assert.Zero(t, sig)
 	assert.Zero(t, ev)
+}
+
+// --- Task 8 fix round: rollup verification, KV stall bound, per-pass cap ---
+
+// A rollup DELETE that races din's compaction can also commit and remove
+// nothing, leaving S's erased-era rollup row beside the recomputed one (where
+// the KV refold could pick it up). EraseDue verifies the rollups before the
+// refold and records nothing until they are clean.
+func TestErase_RollupDeleteLostRaceBlocksDone(t *testing.T) {
+	for _, table := range []string{"lake.signals_latest", "lake.events_latest", "lake.raw_types_latest"} {
+		t.Run(table, func(t *testing.T) {
+			ctx := context.Background()
+			svc := newLakeService(t, t.TempDir())
+			db := svc.DB()
+			f := seedEraseFixture(t, svc, "erd")
+			mat := newEraseMaterializer(t, ctx, db, f)
+			pub := &erasePublisher{}
+			mat.WithLatestPublisher(pub)
+			skipped := false
+			mat.WithEraseDeleteHook(func(tbl string) bool {
+				if tbl == table && !skipped {
+					skipped = true
+					return true // this DELETE removes nothing
+				}
+				return false
+			})
+
+			dinDeleteRaw(t, db, f.s, &f.T)
+			markErased(t, db, f.s, &f.T, true)
+			n, err := mat.EraseDue(ctx)
+			require.True(t, skipped, "the hook saw the %s DELETE", table)
+			require.Error(t, err, "the rollup check must catch the stale %s row", table)
+			assert.Zero(t, n)
+			found, _, _ := dqErasure(t, db, f.s)
+			assert.False(t, found, "no meta.dq_erasures row while %s holds erased-era rows", table)
+			assert.Empty(t, pub.calls, "no KV refold from a dirty rollup")
+
+			n, err = mat.EraseDue(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 1, n, "the next pass completes")
+			assert.Equal(t, []string{f.s}, pub.calls)
+			speed := subjectRollup(t, ctx, db, f.s)[f.s+"|speed"]
+			assert.Equal(t, int64(1), speed.count)
+			assert.Len(t, subjectRollup(t, ctx, db, f.s), 1, "one signals_latest row per name")
+			_, count, _, _ := eventsLatestRow(t, db, f.s, evEngineBlock)
+			assert.Equal(t, int64(1), count)
+			assert.Equal(t, int64(1), rawTypesCount(t, db, f.s, "dimo.status"))
+		})
+	}
+}
+
+// erasePublisher is a LatestPublisher that records EraseSubject calls and the
+// deadline each one saw, failing for the subjects fail selects.
+type erasePublisher struct {
+	fail      func(subject string) bool
+	calls     []string
+	deadlines []time.Time
+}
+
+func (p *erasePublisher) PublishLatest(context.Context, []materializer.SignalRow) {}
+func (p *erasePublisher) BatchSettled()                                           {}
+func (p *erasePublisher) EraseSubject(ctx context.Context, subject string) error {
+	p.calls = append(p.calls, subject)
+	d, _ := ctx.Deadline()
+	p.deadlines = append(p.deadlines, d)
+	if p.fail != nil && p.fail(subject) {
+		return errors.New("kv unavailable")
+	}
+	return nil
+}
+
+// eraseCars lists n cars with no decoded data as lake-done genesis erasures
+// and returns their subjects, sorted.
+func eraseCars(t *testing.T, db *sql.DB, first, n int) []string {
+	t.Helper()
+	subjects := make([]string, n)
+	for i := range n {
+		subjects[i] = fmt.Sprintf("did:erc721:137:%s:%d", vehicleNFT.Hex(), first+i)
+		markErased(t, db, subjects[i], nil, true)
+	}
+	return subjects
+}
+
+// One KV stall per pass, not one per car: the first EraseSubject failure ends
+// the pass and the remaining cars stay pending.
+func TestErase_KVFailureStopsThePass(t *testing.T) {
+	ctx := context.Background()
+	svc := newLakeService(t, t.TempDir())
+	db := svc.DB()
+	mat, _ := newRunner(t, db)
+	pub := &erasePublisher{fail: func(string) bool { return true }}
+	mat.WithLatestPublisher(pub)
+	cars := eraseCars(t, db, 71, 3)
+
+	n, err := mat.EraseDue(ctx)
+	require.Error(t, err)
+	assert.Zero(t, n)
+	assert.Len(t, pub.calls, 1, "the pass stops at the first KV failure")
+	for _, s := range cars {
+		found, _, _ := dqErasure(t, db, s)
+		assert.False(t, found, "%s stays pending", s)
+	}
+	assert.Equal(t, 3.0, materializerMetric(t, "dq_materializer_erase_pending"))
+}
+
+// The KV phase of a pass runs under one shared deadline.
+func TestErase_KVPhaseSharesOneDeadline(t *testing.T) {
+	ctx := context.Background()
+	svc := newLakeService(t, t.TempDir())
+	db := svc.DB()
+	mat, _ := newRunner(t, db)
+	pub := &erasePublisher{}
+	mat.WithLatestPublisher(pub)
+	eraseCars(t, db, 74, 2)
+
+	n, err := mat.EraseDue(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	require.Len(t, pub.deadlines, 2)
+	assert.False(t, pub.deadlines[0].IsZero(), "the KV phase is bounded")
+	assert.True(t, pub.deadlines[0].Equal(pub.deadlines[1]), "every car shares the pass's KV deadline")
+	assert.LessOrEqual(t, time.Until(pub.deadlines[0]), time.Minute)
+}
+
+// A bulk hard-delete is worked off a bounded number of cars per pass.
+func TestErase_PerPassCap(t *testing.T) {
+	ctx := context.Background()
+	svc := newLakeService(t, t.TempDir())
+	db := svc.DB()
+	mat, _ := newRunner(t, db)
+	mat.WithMaxErasuresPerPass(2)
+	cars := eraseCars(t, db, 81, 3)
+
+	n, err := mat.EraseDue(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, n, "at most the cap per pass")
+	assert.Equal(t, 1.0, materializerMetric(t, "dq_materializer_erase_pending"))
+	n, err = mat.EraseDue(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	for _, s := range cars {
+		found, _, _ := dqErasure(t, db, s)
+		assert.True(t, found, "%s erased", s)
+	}
+	assert.Zero(t, materializerMetric(t, "dq_materializer_erase_pending"))
+}
+
+// A car that keeps failing goes to the back of the queue, so it cannot hold
+// the cars behind it off forever under the per-pass cap.
+func TestErase_FailedCarYieldsToOthers(t *testing.T) {
+	ctx := context.Background()
+	svc := newLakeService(t, t.TempDir())
+	db := svc.DB()
+	mat, _ := newRunner(t, db)
+	mat.WithMaxErasuresPerPass(1)
+	cars := eraseCars(t, db, 84, 2) // cars[0] sorts first
+	pub := &erasePublisher{fail: func(s string) bool { return s == cars[0] }}
+	mat.WithLatestPublisher(pub)
+
+	_, err := mat.EraseDue(ctx)
+	require.Error(t, err)
+	n, err := mat.EraseDue(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	assert.Equal(t, []string{cars[0], cars[1]}, pub.calls, "the failed car yields its slot")
+	found, _, _ := dqErasure(t, db, cars[1])
+	assert.True(t, found)
 }

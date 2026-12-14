@@ -75,8 +75,10 @@ func (m *DuckLakeMaterializer) RecomputeRawTypesRollup(ctx context.Context) erro
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM lake.raw_types_latest"); err != nil {
-		return fmt.Errorf("delete: %w", err)
+	if !m.skipDeleteForTest("lake.raw_types_latest") {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM lake.raw_types_latest"); err != nil {
+			return fmt.Errorf("delete: %w", err)
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO lake.raw_types_latest"+rawTypesLatestColumns+duck.RawTypesRollupSelect()); err != nil {
 		return fmt.Errorf("insert: %w", err)
